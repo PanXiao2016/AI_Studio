@@ -1,0 +1,782 @@
+# -*- coding: utf-8 -*-
+"""AI Studio - 本地 2.5D 动画工作台后端
+
+对接本地 ComfyUI (127.0.0.1:8188)，封装两套已定型工作流：
+  Workflow_A_Keyframe_480x832.json  关键帧抽卡
+  Workflow_B_Wan22_Loop_49f_480x832.json  首尾帧闭环循环视频
+"""
+import asyncio
+import hashlib
+import json
+import os
+import random
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from wsclient import WS as ComfyWS
+
+COMFY = "http://127.0.0.1:8188"
+CLIENT_ID = "ai-studio"
+WORKFLOWS = r"G:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\user\default\workflows"
+WF_A = os.path.join(WORKFLOWS, "Workflow_A_Keyframe_480x832.json")
+WF_B = os.path.join(WORKFLOWS, "Workflow_B_Wan22_Loop_49f_480x832.json")
+LORA_DIR = r"G:\Comfy-Desktop\ComfyUI-Shared\models\loras"
+OUT_ROOT = r"D:\AI_Output\ComfyUI"
+KEY_DIR = os.path.join(OUT_ROOT, "Keyframes")
+INPUT_ROOT = r"G:\Comfy-Desktop\ComfyUI-Shared\input"
+TPL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+TPL_ANIMATE = os.path.join(TPL_DIR, "animate_wan2.json")
+TPL_H3 = os.path.join(TPL_DIR, "h3_i2v_audio.json")
+TPL_DUB = os.path.join(TPL_DIR, "mmaudio_v2a_api.json")
+MUX_PS1 = os.path.join(TPL_DIR, "mmaudio_mux.ps1")
+DRIVER_DIRS = [r"D:\Downloads\HYC", r"D:\AI创作\workflows\自制HYC"]
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+DEFAULT_POS = ("masterpiece, best quality, absurdres, 2.5d style, semi-realistic anime, "
+               "1girl, solo, upper body, looking at viewer, detailed eyes, soft lighting, "
+               "rim light, glossy skin, depth of field, clean background")
+DEFAULT_NEG = ("lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, "
+               "fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, "
+               "signature, watermark, username, blurry, 3d render, flat color")
+DEFAULT_MOTION = ("smooth rhythmic motion, subtle breathing, gentle hair swaying, blinking eyes, "
+                  "soft body bounce, locked static camera, consistent character face and outfit, "
+                  "seamless loop, high quality anime animation")
+
+STAGES_A = {"7": "关键帧采样", "10": "面部修复", "11": "保存图片"}
+STAGES_B = {"13": "首尾帧编码", "14": "阶段 1/4 高噪采样", "15": "阶段 2/4 低噪采样",
+            "16": "VAE 解码", "18": "阶段 3/4 2x 超分", "17": "阶段 4/4 RIFE 补帧",
+            "19": "封装 MP4"}
+STAGES_ANIMATE = {"10": "读取驱动视频", "16": "裁切画面", "6": "文本编码", "7": "文本编码",
+                  "11": "动作编码", "12": "动作采样", "13": "裁掉引导帧",
+                  "14": "VAE 解码", "15": "封装 MP4"}
+STAGES_T2V = {"10": "空潜变量", "11": "高噪采样", "12": "低噪采样", "14": "VAE 解码",
+              "15": "RIFE 补帧", "16": "2x 超分", "17": "封装 MP4"}
+STAGES_REF2V = {"5": "参考图", "6": "参考编码", "11": "采样", "12": "VAE 解码",
+                "13": "音频解码", "14": "封装 MP4"}
+STAGES_DUB = {"1": "读取视频", "2": "加载音频模型", "3": "加载特征提取",
+              "4": "音频采样", "5": "保存音轨"}
+STAGES_H3 = {"200": "读取首帧", "128": "文本编码", "131": "音画潜变量", "124": "调度",
+             "125": "音画同步采样", "122": "视频解码", "121": "音频解码", "142": "封装 MP4"}
+
+
+def stage_table(kind, paradigm):
+    if kind == "keyframe":
+        return STAGES_A
+    if kind == "dub":
+        return STAGES_DUB
+    return {"animate": STAGES_ANIMATE, "t2v": STAGES_T2V, "h3": STAGES_H3,
+            "ref2v": STAGES_REF2V}.get(paradigm, STAGES_B)
+
+MODEL_PAIRS = {
+    "q4": ("DasiwaWAN22I2V14BTastysinV8_q4High.gguf",
+           "DasiwaWAN22I2V14BTastysinV8_q4Low.gguf"),
+    "q8": ("wan22EnhancedNSFWSVICamera_nsfwFASTMOVEV2Q8H.gguf",
+           "wan22EnhancedNSFWSVICamera_nsfwFASTMOVEV2Q8L.gguf"),
+}
+MODEL_LABELS = {"q4": "Dasiwa Q4 · 8.99GB×2（默认，8GB 稳）",
+                "q8": "Wan22Enhanced Q8 · 14.35GB×2（未实测）"}
+
+app = FastAPI(title="AI Studio")
+app.mount("/media", StaticFiles(directory=OUT_ROOT), name="media")
+app.mount("/input", StaticFiles(directory=INPUT_ROOT), name="input")
+
+_lock = threading.Lock()
+STATE = {"prompt_id": None, "kind": None, "node": None, "stage": "空闲",
+         "status": "idle", "started": None, "error": None, "last": None}
+PROMPTS = {}
+DUB = {}
+_OI = {"data": None, "ts": 0}
+
+
+def http_json(path, payload=None, timeout=120):
+    url = COMFY + path
+    if payload is None:
+        req = urllib.request.Request(url)
+    else:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        try:
+            j = json.loads(body)
+            detail = j.get("node_errors") or j.get("error") or body
+        except Exception:
+            detail = body
+        raise HTTPException(400, json.dumps(detail, ensure_ascii=False)[:1200])
+
+
+def object_info(force=False):
+    if force or not _OI["data"] or time.time() - _OI["ts"] > 60:
+        _OI["data"] = http_json("/object_info", timeout=120)
+        _OI["ts"] = time.time()
+    return _OI["data"]
+
+
+LINK_TYPES = {"MODEL", "CLIP", "VAE", "IMAGE", "LATENT", "CONDITIONING", "BBOX_DETECTOR",
+              "SEGM_DETECTOR", "UPSCALE_MODEL", "CLIP_VISION_OUTPUT", "SAM_MODEL",
+              "DETAILER_HOOK", "SCHEDULER_FUNC", "MASK", "INTERPOLATION_STATES"}
+CTRL = {"KSampler", "KSamplerAdvanced"}
+
+
+def ui_to_api(wf, oi):
+    nodes = {n["id"]: n for n in wf["nodes"]}
+    api = {}
+    for nid, n in nodes.items():
+        t = n["type"]
+        if t not in oi:
+            raise HTTPException(500, f"节点类未安装: {t}")
+        spec = oi[t]
+        req = spec["input"]["required"]
+        opt = spec.get("input", {}).get("optional", {})
+        req_order = spec.get("input_order", {}).get("required", [])
+        opt_order = spec.get("input_order", {}).get("optional", [])
+        link_names = {i["name"]: i["link"] for i in n.get("inputs", [])}
+        inputs = {}
+        for name, lid in link_names.items():
+            if lid is None:
+                continue
+            src = next(l for l in wf["links"] if l[0] == lid)
+            inputs[name] = [str(src[1]), src[2]]
+        wv = n.get("widgets_values")
+        if isinstance(wv, dict):
+            for k, v in wv.items():
+                if k in req or k in opt:
+                    inputs[k] = v
+        elif isinstance(wv, list):
+            vals = list(wv)
+            ctrl_idx = {"KSampler": 1, "KSamplerAdvanced": 2}.get(t)
+            if ctrl_idx is not None and len(vals) > ctrl_idx:
+                del vals[ctrl_idx]  # control_after_generate，前端专用
+            names = [x for x in req_order if x not in link_names]
+            for name, val in zip(names, vals):
+                inputs[name] = val
+        api[str(nid)] = {"class_type": t, "inputs": inputs}
+    return api
+
+
+def vram_guard(threshold_gb=4.0):
+    """提交前检查空闲显存；不足则卸载旧模型，避免切换大模型时拥堵。"""
+    try:
+        s = http_json("/system_stats", timeout=10)
+        free = s["devices"][0]["vram_free"] / (1024 ** 3)
+        if free < threshold_gb:
+            http_json("/free", {"unload_models": True, "free_memory": True}, timeout=30)
+            time.sleep(2)
+            return {"freed": True, "free_before": round(free, 2)}
+        return {"freed": False, "free_before": round(free, 2)}
+    except Exception as e:
+        # 读不到显存状态时不再跳过：保守卸载一次，避免跨模型切换拥堵
+        try:
+            http_json("/free", {"unload_models": True, "free_memory": True}, timeout=30)
+            time.sleep(2)
+            return {"freed": True, "free_before": None, "fallback": True,
+                    "reason": str(e)[:80]}
+        except Exception:
+            return {"freed": False, "free_before": None, "fallback": True,
+                    "reason": str(e)[:80]}
+
+
+def submit_api(kind, api, paradigm=None):
+    guard = vram_guard()
+    res = http_json("/prompt", {"prompt": api, "client_id": CLIENT_ID})
+    if res.get("node_errors"):
+        raise HTTPException(400, json.dumps(res["node_errors"], ensure_ascii=False)[:800])
+    pid = res["prompt_id"]
+    with _lock:
+        PROMPTS[pid] = kind
+        STATE.update({"prompt_id": pid, "kind": kind, "paradigm": paradigm, "node": None,
+                      "stage": "已提交", "status": "running", "started": time.time(),
+                      "error": None, "last": None, "timeline": [], "guard": guard})
+    return pid
+
+
+def submit(kind, wf, seed):
+    return submit_api(kind, ui_to_api(wf, object_info()))
+
+
+def probe_duration(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                        "-of", "default=nw=1:nk=1", path],
+                       capture_output=True, text=True, timeout=30)
+    return float(r.stdout.strip())
+
+
+def _dub_mux(pid, audio, video_name):
+    try:
+        src = os.path.join(OUT_ROOT, video_name)
+        audio_abs = os.path.join(OUT_ROOT, audio.get("subfolder", ""), audio["filename"])
+        stem = os.path.splitext(os.path.basename(video_name))[0]
+        out = os.path.join(OUT_ROOT, stem + "_音效.mp4")
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", MUX_PS1, "-Video", src, "-Audio", audio_abs, "-Out", out],
+                           capture_output=True, text=True, timeout=600)
+        ok = r.returncode == 0 and os.path.isfile(out)
+        with _lock:
+            STATE.update({"status": "done" if ok else "error",
+                          "stage": "配音完成" if ok else "混流失败",
+                          "error": None if ok else (r.stderr or "")[-300:],
+                          "muxing": False,
+                          "last": {"filename": os.path.basename(out), "type": "output"} if ok else None})
+    except Exception as e:
+        with _lock:
+            STATE.update({"status": "error", "stage": "混流异常", "error": str(e)[:300], "muxing": False})
+
+
+def finish(pid, ok, error=None):
+    with _lock:
+        if STATE.get("prompt_id") != pid or STATE.get("status") != "running":
+            return
+        if STATE.get("muxing"):
+            return
+        kind = PROMPTS.get(pid) or STATE.get("kind")
+    last = None
+    audio = None
+    for attempt in range(4):
+        try:
+            h = http_json("/history/" + pid).get(pid, {})
+            outs = h.get("outputs", {})
+            if ok:
+                for _nid, out in outs.items():
+                    for key in ("images", "gifs"):
+                        for item in out.get(key, []):
+                            last = item
+                    for item in out.get("audio", []):
+                        audio = item
+        except Exception:
+            pass
+        if not (ok and kind == "dub" and audio is None):
+            break
+        time.sleep(1.0)
+    job = DUB.pop(pid, None) if kind == "dub" else None
+    if ok and job and audio:
+        with _lock:
+            STATE.update({"stage": "混流中", "status": "running", "muxing": True})
+            PROMPTS.pop(pid, None)
+        threading.Thread(target=_dub_mux, args=(pid, audio, job["video"]), daemon=True).start()
+        return
+    with _lock:
+        STATE.update({"status": "done" if ok else "error", "stage": "完成" if ok else "失败",
+                      "error": error, "last": last})
+        PROMPTS.pop(pid, None)
+
+
+def monitor():
+    """常驻线程：监听 ComfyUI WebSocket，把节点事件翻译成阶段状态
+
+    注意：ComfyUI 的 executing 事件只推给提交该任务的 client_id，
+    因此这里必须与 submit() 使用同一个 CLIENT_ID。另加 /history 轮询兜底。
+    """
+    last_poll = 0.0
+    while True:
+        ws = None
+        try:
+            ws = ComfyWS(path=f"/ws?clientId={CLIENT_ID}")
+            while True:
+                try:
+                    raw = ws.recv()
+                except socket.timeout:
+                    if time.time() - last_poll > 2:
+                        last_poll = time.time()
+                        with _lock:
+                            pid = STATE.get("prompt_id")
+                            st = STATE.get("status")
+                            started = STATE.get("started")
+                        if pid and st == "running" and started and time.time() - started > 3:
+                            try:
+                                if pid in http_json("/history/" + pid, timeout=15):
+                                    finish(pid, True)
+                            except Exception:
+                                pass
+                    continue
+                if not raw:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                typ = msg.get("type")
+                data = msg.get("data", {})
+                pid = data.get("prompt_id")
+                if typ == "executing":
+                    node = data.get("node")
+                    if node is None:
+                        with _lock:
+                            cur = STATE.get("prompt_id")
+                        if cur == pid:
+                            finish(pid, True)
+                        continue
+                    with _lock:
+                        kind = PROMPTS.get(pid, STATE.get("kind"))
+                        table = stage_table(kind, STATE.get("paradigm"))
+                        stage = table.get(str(node))
+                        if stage:
+                            STATE.update({"node": str(node), "stage": stage})
+                        tl = STATE.get("timeline")
+                        if isinstance(tl, list) and STATE.get("started"):
+                            tl.append({"node": str(node),
+                                       "t": round(time.time() - STATE["started"], 2)})
+                elif typ == "execution_success":
+                    with _lock:
+                        cur = STATE.get("prompt_id")
+                    if cur == pid:
+                        finish(pid, True)
+                elif typ == "execution_error":
+                    with _lock:
+                        cur = STATE.get("prompt_id")
+                    if cur == pid:
+                        finish(pid, False, data.get("exception_message", "执行错误"))
+        except Exception:
+            time.sleep(2)
+        finally:
+            if ws:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+            time.sleep(2)
+
+
+@app.on_event("startup")
+def _startup():
+    threading.Thread(target=monitor, daemon=True).start()
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(HERE, "index.html"))
+
+
+@app.get("/api/meta")
+def meta():
+    loras = []
+    if os.path.isdir(LORA_DIR):
+        for root, _dirs, files in os.walk(LORA_DIR):
+            for f in files:
+                if f.lower().endswith(".safetensors"):
+                    rel = os.path.relpath(os.path.join(root, f), LORA_DIR).replace("\\", "/")
+                    loras.append(rel)
+    loras.sort()
+    try:
+        combo = object_info()["UnetLoaderGGUF"]["input"]["required"]["unet_name"][0]
+    except Exception:
+        combo = []
+    models = []
+    for key, (hi, lo) in MODEL_PAIRS.items():
+        if hi in combo and lo in combo:
+            models.append({"id": key, "label": MODEL_LABELS[key], "high": hi, "low": lo})
+    paradigms = [
+        {"id": "t2v", "label": "文生视频", "enabled": True,
+         "note": "无专用 T2V 模型，用 I2V 权重 + 空潜变量近似"},
+        {"id": "i2v", "label": "图生视频", "enabled": True, "note": "单帧 + 自由运镜"},
+        {"id": "flf", "label": "首尾帧", "enabled": True, "note": "循环或 A→B 过渡"},
+        {"id": "animate", "label": "动作迁移", "enabled": True,
+         "note": "Wan-Animate-2 端到端：参考图 + 驱动视频，464×816 / 33 帧 / 6 步"},
+        {"id": "h3", "label": "H3 原声", "enabled": True,
+         "note": "MiniMax H3 音画同步直出，自带音轨，4 步 Turbo"},
+        {"id": "ref2v", "label": "主体参考", "enabled": True, "note": "MiniMax H3 Ref2V"},
+    ]
+    return {"loras": loras,
+            "defaults": {"positive": DEFAULT_POS, "negative": DEFAULT_NEG, "motion": DEFAULT_MOTION},
+            "models": models, "paradigms": paradigms, "output_root": OUT_ROOT}
+
+
+@app.get("/api/keyframes")
+def keyframes():
+    items = []
+    if os.path.isdir(KEY_DIR):
+        for f in os.listdir(KEY_DIR):
+            if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                p = os.path.join(KEY_DIR, f)
+                items.append({"name": f, "rel": f"Keyframes/{f}",
+                              "url": "/media/Keyframes/" + urllib.parse.quote(f),
+                              "mtime": os.path.getmtime(p), "size": os.path.getsize(p)})
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
+
+
+@app.get("/api/videos")
+def videos():
+    items = []
+    if os.path.isdir(OUT_ROOT):
+        for f in os.listdir(OUT_ROOT):
+            if f.lower().endswith(".mp4"):
+                p = os.path.join(OUT_ROOT, f)
+                items.append({"name": f, "url": "/media/" + urllib.parse.quote(f),
+                              "mtime": os.path.getmtime(p), "size": os.path.getsize(p)})
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
+
+
+@app.get("/api/status")
+def status():
+    with _lock:
+        s = dict(STATE)
+    if s.get("started") and s["status"] == "running":
+        s["elapsed"] = round(time.time() - s["started"], 1)
+    return s
+
+
+class KeyframeReq(BaseModel):
+    prompt: str = DEFAULT_POS
+    negative: str = DEFAULT_NEG
+    lora: str = ""
+    strength: float = 0.85
+    checkpoint: str | None = None
+    batch: int = 1
+    seed: int | None = None
+    steps: int = 28
+    cfg: float = 5.5
+
+
+@app.post("/api/keyframe")
+def gen_keyframe(req: KeyframeReq):
+    seed = req.seed if req.seed is not None else random.randint(1, 2**31 - 1)
+    wf = json.load(open(WF_A, encoding="utf-8"))
+    for n in wf["nodes"]:
+        t, nid = n["type"], n["id"]
+        if t == "CheckpointLoaderSimple" and req.checkpoint:
+            n["widgets_values"] = [req.checkpoint]
+        elif t == "LoraLoader" and nid == 2 and req.lora:
+            n["widgets_values"] = [req.lora, req.strength, req.strength]
+        elif t == "CLIPTextEncode" and nid == 4:
+            n["widgets_values"] = [req.prompt]
+        elif t == "CLIPTextEncode" and nid == 5:
+            n["widgets_values"] = [req.negative]
+        elif t == "EmptyLatentImage":
+            n["widgets_values"] = [480, 832, max(1, min(8, req.batch))]
+        elif t == "KSampler":
+            wv = n["widgets_values"]
+            wv[0], wv[2], wv[3] = seed, req.steps, req.cfg
+        elif t == "FaceDetailer":
+            wv = n["widgets_values"]
+            if len(wv) > 3:
+                wv[3] = seed
+    return {"prompt_id": submit("keyframe", wf, seed), "seed": seed}
+
+
+ALIGN_LINE = ("For the target video, at 0.00 seconds into the target video, "
+              "<Picture 1> (from [Shot 1]) is fully referenced.")
+DEFAULT_SOUNDSCAPE = "Quiet room ambience, faint fabric rustle, soft breathing."
+DEFAULT_MUSIC = "Gentle ambient piano with warm pad, slow tempo, unobtrusive."
+NO_MUSIC_KEYS = ("无背景音乐", "无配乐", "无音乐", "no music", "no bgm")
+
+
+def build_h3_prompt(visual, sound):
+    """按 h3-prompt-skill.md 的 A 派三段式拼装：对齐句 + 画面 + 环境声 + 配乐。"""
+    v = (visual or "").strip()
+    if v.startswith("For the target video"):
+        return v
+    if "integrated_multimodal_description" not in v:
+        v = "integrated_multimodal_description: [Shot 1] " + v
+    parts = [ALIGN_LINE, "", v]
+    if "overall_soundscape" not in v:
+        s = (sound or "").strip()
+        if s:
+            parts += ["", "overall_soundscape: " + s]
+            parts += ["", "non_diegetic_music: " + ("N/A" if any(k in s for k in NO_MUSIC_KEYS) else DEFAULT_MUSIC)]
+        else:
+            parts += ["", "overall_soundscape: " + DEFAULT_SOUNDSCAPE]
+            parts += ["", "non_diegetic_music: " + DEFAULT_MUSIC]
+    return "\n".join(parts)
+
+
+def image_node(rel):
+    """关键帧库图片走 LoadImageOutput，上传图片走 LoadImage"""
+    if rel.startswith("upload:"):
+        return "LoadImage", {"image": rel[7:]}
+    return "LoadImageOutput", {"image": f"{rel} [output]"}
+
+
+@app.post("/api/upload")
+async def upload(request: Request, name: str):
+    safe = os.path.basename(name).replace(" ", "_")
+    ext = os.path.splitext(safe)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov"):
+        raise HTTPException(400, "不支持的文件类型")
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "空文件")
+    dst = os.path.join(INPUT_ROOT, safe)
+    with open(dst, "wb") as f:
+        f.write(data)
+    kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
+    return {"name": safe, "rel": "upload:" + safe, "kind": kind,
+            "url": "/input/" + urllib.parse.quote(safe), "size": len(data)}
+
+
+class VideoReq(BaseModel):
+    paradigm: str = "flf"       # t2v | i2v | flf | animate | ref2v
+    image_rel: str | None = None
+    end_image_rel: str | None = None
+    driving_video: str | None = None
+    driver_name: str | None = None
+    mode: str | None = None     # flf: loop | transition
+    model: str = "q4"
+    prompt: str = DEFAULT_MOTION
+    negative: str = DEFAULT_NEG
+    seed: int | None = None
+    width: int = 480
+    height: int = 832
+    length: int = 49
+    sound: str | None = None
+    crop_x: int = 0
+    crop_y: int = 0
+    dry: bool = False
+
+
+@app.post("/api/video")
+def gen_video(req: VideoReq):
+    seed = req.seed if req.seed is not None else random.randint(1, 2**31 - 1)
+    p = req.paradigm
+    if p == "animate":
+        if not req.image_rel:
+            raise HTTPException(400, "动作迁移需要角色参考图")
+        drv = req.driving_video
+        cx, cy = req.crop_x, req.crop_y
+        if req.driver_name:
+            src = find_driver(req.driver_name)
+            if not src:
+                raise HTTPException(404, "驱动素材不存在: " + req.driver_name)
+            alias = "drive_" + hashlib.md5(req.driver_name.encode("utf-8")).hexdigest()[:8] + ".mp4"
+            shutil.copy2(src, os.path.join(INPUT_ROOT, alias))
+            drv = alias
+            try:
+                w, h = probe_wh(src)
+                cx, cy = max(0, (w - 512) // 2), max(0, (h - 896) // 2)
+            except Exception:
+                pass
+        if not drv:
+            raise HTTPException(400, "动作迁移需要驱动视频（选内置素材或上传 MP4）")
+        api = json.load(open(TPL_ANIMATE, encoding="utf-8"))
+        ct, inp = image_node(req.image_rel)
+        api["8"] = {"class_type": ct, "inputs": inp}
+        api["10"]["inputs"]["video"] = drv
+        api["10"]["inputs"]["frame_load_cap"] = req.length
+        api["16"]["inputs"]["x"] = cx
+        api["16"]["inputs"]["y"] = cy
+        api["11"]["inputs"].update(width=req.width, height=req.height, length=req.length)
+        api["6"]["inputs"]["text"] = req.prompt
+        api["7"]["inputs"]["text"] = req.negative
+        api["12"]["inputs"]["seed"] = seed
+        if req.dry:
+            return {"dry": True, "paradigm": p, "nodes": len(api),
+                    "ref": api["8"], "drive": drv, "crop": [cx, cy],
+                    "size": [req.width, req.height, req.length]}
+        return {"prompt_id": submit_api("video", api, p), "seed": seed, "paradigm": p}
+    if p == "h3":
+        if not req.image_rel:
+            raise HTTPException(400, "H3 原声需要一张首帧")
+        L = req.length
+        if (L - 5) % 17:
+            L = 5 + max(0, round((L - 5) / 17)) * 17
+            L = max(22, L)
+        api = json.load(open(TPL_H3, encoding="utf-8"))
+        ct, inp = image_node(req.image_rel)
+        api["200"] = {"class_type": ct, "inputs": inp}
+        api["201"] = {"class_type": "ImageScale",
+                      "inputs": {"image": ["200", 0], "upscale_method": "lanczos",
+                                 "width": req.width, "height": req.height, "crop": "center"}}
+        api["131"]["inputs"].update(prompt=build_h3_prompt(req.prompt, req.sound),
+                                    width=req.width, height=req.height, length=L,
+                                    first_frame=["201", 0])
+        api["144"]["inputs"]["seed"] = seed
+        if req.dry:
+            return {"dry": True, "paradigm": p, "nodes": len(api),
+                    "size": [req.width, req.height, L], "ref": api["200"]}
+        return {"prompt_id": submit_api("video", api, p), "seed": seed,
+                "paradigm": p, "length": L}
+    if p in ("t2v", "ref2v"):
+        tpl = os.path.join(TPL_DIR, "t2v_wan22.json" if p == "t2v" else "ref2v_h3.json")
+        api = json.load(open(tpl, encoding="utf-8"))
+        if p == "t2v":
+            api["8"]["inputs"]["text"] = req.prompt
+            api["9"]["inputs"]["text"] = req.negative
+            api["10"]["inputs"].update(width=req.width, height=req.height, length=req.length)
+            api["11"]["inputs"]["noise_seed"] = seed
+        else:
+            if not req.image_rel:
+                raise HTTPException(400, "Ref2V 需要一张角色参考图")
+            ct, inp = image_node(req.image_rel)
+            api["5"] = {"class_type": ct, "inputs": inp}
+            api["6"]["inputs"].update(prompt=req.prompt, width=req.width,
+                                      height=req.height, length=req.length)
+            api["6"]["inputs"]["ref_images"] = [["5", 0]]
+            api["10"]["inputs"]["noise_seed"] = seed
+        if req.dry:
+            return {"dry": True, "paradigm": p, "nodes": len(api)}
+        return {"prompt_id": submit_api("video", api, p), "seed": seed, "paradigm": p}
+
+    # i2v / flf 共用 B 工作流
+    if not req.image_rel:
+        raise HTTPException(400, "未选择关键帧")
+    mode = "loop" if p == "i2v" else (req.mode or "loop")
+    if p == "flf" and mode == "transition" and not req.end_image_rel:
+        raise HTTPException(400, "双图过渡需要结束帧")
+    wf = json.load(open(WF_B, encoding="utf-8"))
+    ct, inp = image_node(req.image_rel)
+    for n in wf["nodes"]:
+        t, nid = n["type"], n["id"]
+        if nid == 1 and t in ("LoadImageOutput", "LoadImage"):
+            n["type"] = ct
+            n["widgets_values"] = [inp["image"]]
+        elif t == "CLIPTextEncode" and nid == 11:
+            n["widgets_values"] = [req.prompt]
+        elif t == "CLIPTextEncode" and nid == 12:
+            n["widgets_values"] = [req.negative]
+        elif t == "KSamplerAdvanced" and nid == 14:
+            n["widgets_values"][1] = seed
+    api = ui_to_api(wf, object_info())
+    hi, lo = MODEL_PAIRS.get(req.model, MODEL_PAIRS["q4"])
+    combo = object_info()["UnetLoaderGGUF"]["input"]["required"]["unet_name"][0]
+    if hi not in combo or lo not in combo:
+        hi, lo = MODEL_PAIRS["q4"]
+    api["5"]["inputs"]["unet_name"] = hi
+    api["6"]["inputs"]["unet_name"] = lo
+    if p == "i2v" or mode == "loop":
+        if p == "i2v":
+            api["13"]["class_type"] = "WanImageToVideo"
+            api["13"]["inputs"].pop("end_image", None)
+    elif mode == "transition":
+        ct2, inp2 = image_node(req.end_image_rel)
+        api["20"] = {"class_type": ct2, "inputs": inp2}
+        api["13"]["inputs"]["end_image"] = ["20", 0]
+    if req.dry:
+        return {"dry": True, "paradigm": p, "mode": mode, "unet": [hi, lo],
+                "node13": api["13"], "node20": api.get("20")}
+    return {"prompt_id": submit_api("video", api, p), "seed": seed,
+            "paradigm": p, "mode": mode, "model": req.model, "unet": [hi, lo]}
+
+
+class RevealReq(BaseModel):
+    name: str
+
+
+@app.post("/api/reveal")
+def reveal(req: RevealReq):
+    p = os.path.abspath(os.path.join(OUT_ROOT, req.name))
+    if not p.startswith(os.path.abspath(OUT_ROOT)):
+        raise HTTPException(400, "非法路径")
+    folder = p if os.path.isdir(p) else os.path.dirname(p)
+    subprocess.Popen(["explorer", "/select,", p] if os.path.isfile(p) else ["explorer", folder])
+    return {"ok": True}
+
+
+class DubReq(BaseModel):
+    video: str
+    prompt: str = ""
+    steps: int = 25
+    cfg: float = 4.5
+    seed: int | None = None
+
+
+@app.post("/api/dub")
+def dub(req: DubReq):
+    src = os.path.join(OUT_ROOT, req.video)
+    if not os.path.isfile(src):
+        raise HTTPException(404, "视频不存在")
+    dur = probe_duration(src)
+    tmp = "_dub_" + os.path.basename(req.video)
+    shutil.copy2(src, os.path.join(INPUT_ROOT, tmp))
+    api = json.load(open(TPL_DUB, encoding="utf-8"))
+    api["1"]["inputs"]["video"] = tmp
+    api["1"]["inputs"]["force_rate"] = 25.0
+    api["4"]["inputs"].update(duration=round(dur, 3), steps=req.steps, cfg=req.cfg,
+                              seed=req.seed if req.seed is not None else random.randint(1, 2**31 - 1),
+                              prompt=req.prompt)
+    api["5"]["inputs"]["filename_prefix"] = "mmaudio/" + os.path.splitext(os.path.basename(req.video))[0]
+    pid = submit_api("dub", api)
+    DUB[pid] = {"video": req.video}
+    return {"prompt_id": pid, "duration": round(dur, 3), "video": req.video}
+
+
+_DRV = {"ts": 0.0, "items": []}
+
+
+def probe_wh(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                        "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
+                       capture_output=True, text=True, timeout=30)
+    w, h = r.stdout.strip().split(",")[:2]
+    return int(w), int(h)
+
+
+def find_driver(name):
+    for d in DRIVER_DIRS:
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+@app.get("/api/drivers")
+def drivers():
+    if _DRV["items"] and time.time() - _DRV["ts"] < 30:
+        return _DRV["items"]
+    items = []
+    for d in DRIVER_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if not f.lower().endswith((".mp4", ".webm", ".mov")):
+                continue
+            p = os.path.join(d, f)
+            try:
+                w, h = probe_wh(p)
+            except Exception:
+                w = h = 0
+            items.append({"name": f, "dir": d, "size": os.path.getsize(p), "w": w, "h": h,
+                          "crop": [max(0, (w - 512) // 2), max(0, (h - 896) // 2)]})
+    _DRV.update({"ts": time.time(), "items": items})
+    return items
+
+
+@app.get("/api/presets")
+def presets():
+    return [{
+        "id": "velina",
+        "label": "维琳娜（Illustrious）",
+        "checkpoint": "aMixIllustrious_aMix.safetensors",
+        "lora": "Velina_ZZZ_Illustrious_v09.safetensors",
+        "strength": 0.9,
+        "positive": ("masterpiece, best quality, absurdres, 2.5d style, semi-realistic anime, "
+                     "1girl, solo, velina \\(creator:wiehhg\\), detailed eyes, soft lighting, "
+                     "rim light, glossy skin, depth of field, clean background"),
+        "negative": ("lowres, bad anatomy, bad hands, extra fingers, missing fingers, deformed, "
+                     "child, loli, flat color, 3d render, text, watermark, jpeg artifacts"),
+    }]
+
+
+@app.websocket("/ws")
+async def ws_status(ws: WebSocket):
+    await ws.accept()
+    try:
+        while True:
+            with _lock:
+                s = dict(STATE)
+            if s.get("started") and s["status"] == "running":
+                s["elapsed"] = round(time.time() - s["started"], 1)
+            await ws.send_json(s)
+            await asyncio.sleep(0.5)
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        return
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8090, log_level="warning")

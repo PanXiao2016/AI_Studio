@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Studio v3 · 多范式视频工作站</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  html,body{background:#0b0d12;color:#e6e8ee;font-family:ui-sans-serif,system-ui,"Segoe UI","Microsoft YaHei",sans-serif}
+  .card{background:#141821;border:1px solid #232a37;border-radius:14px}
+  .bar{background:linear-gradient(90deg,#6366f1,#a855f7);transition:width .5s ease}
+  .thumb{background:#0f131b;border:1px solid #232a37}
+  .thumb.sel{border-color:#818cf8;box-shadow:0 0 0 2px rgba(129,140,248,.35)}
+  .thumb.selend{border-color:#e879f9;box-shadow:0 0 0 2px rgba(232,121,249,.35)}
+  textarea,input,select{background:#0f131b;border:1px solid #2a3242;color:#e6e8ee}
+  textarea:focus,input:focus,select:focus{outline:none;border-color:#6366f1}
+  .tab{background:#0f131b;border:1px solid #2a3242}
+  .tab.on{background:#4f46e5;border-color:#4f46e5}
+  .tab.off{opacity:.35;cursor:not-allowed}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:#2a3242;border-radius:8px}
+</style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-[1500px] mx-auto px-5 py-5">
+
+  <header class="flex items-center justify-between mb-5">
+    <div>
+      <h1 class="text-xl font-semibold tracking-wide">AI Studio <span class="text-slate-500 text-sm font-normal">v3 · 多范式视频工作站</span></h1>
+      <p class="text-xs text-slate-500 mt-1">抽卡 → 文生 / 图生 / 首尾帧 / 主体参考 · 复用本地模型，零下载</p>
+    </div>
+    <div class="flex items-center gap-3">
+      <span id="pill" class="px-3 py-1 rounded-full text-xs bg-slate-800 text-slate-400">空闲</span>
+      <button onclick="reveal('')" class="px-3 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700">打开输出目录</button>
+    </div>
+  </header>
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+
+    <!-- 左：关键帧 -->
+    <section class="card p-5">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="font-medium">① 关键帧抽卡 <span class="text-xs text-slate-500">Workflow A</span></h2>
+        <span class="text-xs text-slate-500">480×832 · FaceDetailer</span>
+      </div>
+
+      <div class="flex items-center justify-between mb-1">
+        <label class="text-xs text-slate-400">角色 LoRA</label>
+        <select id="preset" class="text-[11px] rounded px-1 py-0.5" onchange="applyPreset()">
+          <option value="">套用预设…</option>
+        </select>
+      </div>
+      <select id="lora" class="w-full rounded-lg px-3 py-2 text-sm mb-3"></select>
+
+      <div class="flex items-center gap-3 mb-3">
+        <span class="text-xs text-slate-400 w-16">强度</span>
+        <input id="strength" type="range" min="0" max="1.2" step="0.05" value="0.85" class="flex-1" oninput="sv.textContent=this.value" />
+        <span id="sv" class="text-xs text-slate-300 w-8 text-right">0.85</span>
+      </div>
+
+      <label class="block text-xs text-slate-400 mb-1">正向提示词</label>
+      <textarea id="pos" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mb-3"></textarea>
+
+      <details class="mb-3">
+        <summary class="text-xs text-slate-400 cursor-pointer select-none">负向提示词</summary>
+        <textarea id="neg" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mt-2"></textarea>
+      </details>
+
+      <div class="grid grid-cols-3 gap-3 mb-4">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">张数</label>
+          <div class="flex gap-1" id="batchBox">
+            <button data-b="1" class="bt flex-1 py-1.5 rounded-lg text-xs bg-indigo-600">1</button>
+            <button data-b="4" class="bt flex-1 py-1.5 rounded-lg text-xs bg-slate-800">4</button>
+            <button data-b="8" class="bt flex-1 py-1.5 rounded-lg text-xs bg-slate-800">8</button>
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">步数 / CFG</label>
+          <div class="flex gap-1">
+            <input id="steps" type="number" value="28" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+            <input id="cfg" type="number" step="0.1" value="5.5" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">种子</label>
+          <input id="seedA" type="number" placeholder="随机" class="w-full rounded-lg px-2 py-1.5 text-xs" />
+        </div>
+      </div>
+
+      <button id="btnA" onclick="genKeyframes()" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium">开始抽卡</button>
+
+      <div class="mt-4">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs text-slate-400">关键帧图库 <span class="text-slate-600">（悬停选「起」「终」）</span></span>
+          <button onclick="loadKeyframes()" class="text-xs text-slate-500 hover:text-slate-300">刷新</button>
+        </div>
+        <div id="kgrid" class="grid grid-cols-3 gap-2 max-h-[420px] overflow-y-auto pr-1"></div>
+      </div>
+    </section>
+
+    <!-- 右：视频 -->
+    <section class="card p-5">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="font-medium">② 视频生成</h2>
+        <span id="engine" class="text-xs text-slate-500">—</span>
+      </div>
+
+      <div class="grid grid-cols-6 gap-1 p-1 rounded-xl bg-[#0f131b] border border-[#2a3242] mb-3" id="tabBox"></div>
+
+      <!-- H3 原声 -->
+      <div data-p="h3" class="pblock">
+        <div class="grid grid-cols-3 gap-2 mb-2">
+          <div><label class="block text-xs text-slate-400 mb-1">宽</label><input id="h3W" type="number" value="576" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+          <div><label class="block text-xs text-slate-400 mb-1">高</label><input id="h3H" type="number" value="1024" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+          <div><label class="block text-xs text-slate-400 mb-1">帧数</label><input id="h3L" type="number" value="73" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+        </div>
+        <label class="block text-xs text-slate-400 mb-1">声音 / 音效描述（可选）</label>
+        <textarea id="h3Sound" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-2"
+          placeholder="留空走默认配乐；例如：细腻的呼吸声、衣物摩擦声、柔和室内环境音，无背景音乐"></textarea>
+        <p class="text-[11px] text-emerald-400/80 mb-3">音画同步直出，成片自带音轨。帧数需满足 (n−5) 能被 17 整除，会自动吸附。</p>
+      </div>
+
+      <!-- T2V -->
+      <div data-p="t2v" class="pblock">
+        <div class="grid grid-cols-3 gap-2 mb-3">
+          <div><label class="block text-xs text-slate-400 mb-1">宽</label><input id="t2vW" type="number" value="480" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+          <div><label class="block text-xs text-slate-400 mb-1">高</label><input id="t2vH" type="number" value="832" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+          <div><label class="block text-xs text-slate-400 mb-1">帧数</label><input id="t2vL" type="number" value="49" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+        </div>
+        <p class="text-[11px] text-amber-400/80 mb-3">本地无专用 T2V 模型，此模式用 I2V 权重 + 空潜变量近似，效果弱于真实 T2V。</p>
+      </div>
+
+      <!-- 图片槽（i2v / flf / ref2v / animate） -->
+      <div class="flex gap-3 mb-3 pblock" data-p="i2v flf ref2v animate h3">
+        <div class="flex-1">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-[10px] text-slate-500" id="startLabel">起始帧</span>
+            <button onclick="uploadTo('start')" class="text-[10px] text-indigo-400 hover:text-indigo-300">上传</button>
+          </div>
+          <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="slotStart">
+            <img id="imgStart" class="w-full h-full object-cover hidden" />
+            <span id="emptyStart" class="text-[10px] text-slate-600 px-2 text-center">点「起」或上传</span>
+          </div>
+        </div>
+        <div class="flex-1" id="endWrap">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-[10px] text-slate-500">结束帧</span>
+            <button onclick="uploadTo('end')" class="text-[10px] text-fuchsia-400 hover:text-fuchsia-300">上传</button>
+          </div>
+          <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center border-dashed" id="slotEnd">
+            <img id="imgEnd" class="w-full h-full object-cover hidden" />
+            <span id="emptyEnd" class="text-[10px] text-slate-600 px-2 text-center">点「终」指定</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="pblock mb-3" data-p="animate">
+        <label class="block text-xs text-slate-400 mb-1">内置驱动素材库</label>
+        <select id="driver" class="w-full rounded-lg px-2 py-1.5 text-xs mb-2" onchange="pickDriver()">
+          <option value="">手动上传…</option>
+        </select>
+        <label class="block text-xs text-slate-400 mb-1">驱动视频（MP4，动作来源）</label>
+        <div class="flex gap-2">
+          <input id="driveName" class="flex-1 rounded-lg px-2 py-1.5 text-xs" placeholder="未选择" readonly />
+          <button onclick="uploadVideo()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">上传</button>
+        </div>
+        <p class="text-[11px] text-amber-400/80 mt-1">提示词只描述参考图的人物与背景外观，<b>不要写动作</b>；动作由驱动视频决定。</p>
+      </div>
+
+      <label class="flex items-center gap-2 mb-3 pblock" data-p="flf">
+        <input id="loopChk" type="checkbox" checked onchange="syncMode()" class="accent-indigo-500" />
+        <span class="text-xs text-slate-400">首尾同图循环（取消则用 A→B 过渡）</span>
+      </label>
+
+      <div class="pblock" data-p="i2v flf">
+        <label class="block text-xs text-slate-400 mb-1">视频模型（高/低噪对）</label>
+        <select id="model" class="w-full rounded-lg px-3 py-2 text-xs mb-3"></select>
+      </div>
+
+      <label class="block text-xs text-slate-400 mb-1" id="promptLabel">动作提示词</label>
+      <textarea id="motion" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mb-2"></textarea>
+
+      <div class="flex gap-2 mb-4">
+        <input id="seedB" type="number" placeholder="种子（随机）" class="flex-1 rounded-lg px-2 py-1.5 text-xs" />
+        <button id="btnB" onclick="genVideo()" class="px-4 py-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-xs font-medium">生成</button>
+      </div>
+
+      <div class="mb-4">
+        <div class="flex items-center justify-between text-xs mb-1">
+          <span id="stage" class="text-slate-400">空闲</span>
+          <span id="elapsed" class="text-slate-500"></span>
+        </div>
+        <div class="h-2 rounded-full bg-slate-800 overflow-hidden"><div id="bar" class="bar h-full" style="width:0%"></div></div>
+      </div>
+
+      <div class="flex items-center justify-between mb-2">
+        <span class="text-xs text-slate-400">成片库</span>
+        <button onclick="loadVideos()" class="text-xs text-slate-500 hover:text-slate-300">刷新</button>
+      </div>
+      <div id="vgrid" class="grid grid-cols-2 gap-2 max-h-[360px] overflow-y-auto pr-1"></div>
+    </section>
+  </div>
+</div>
+
+<input type="file" id="filePick" class="hidden" accept="image/*" />
+
+<script>
+const S = { lora:null, batch:1, paradigm:"flf",
+            start:null, end:null, drive:null, driverName:null, presets:[],
+            lastStatus:null, busy:false };
+const $ = id => document.getElementById(id);
+const ENGINE = { t2v:"Wan2.2 Q4 · T2V 近似", i2v:"Wan2.2 Q4 · I2V",
+                 flf:"Wan2.2 Q4 · FLF", animate:"Wan-Animate-2 · 464×816/33f/6步",
+                 h3:"MiniMax H3 · 音画同步原声", ref2v:"MiniMax H3 Ref2V" };
+const BTN = { t2v:"生成视频", i2v:"生成运镜视频", flf:"生成视频", animate:"生成动作视频",
+              h3:"生成原声视频", ref2v:"生成参考视频" };
+const pctFor = s => {
+  if(!s) return 0;
+  if(s.includes("高噪")) return 30; if(s.includes("低噪")) return 62;
+  if(s.includes("VAE")) return 72; if(s.includes("超分")) return 86;
+  if(s.includes("RIFE")) return 95; if(s.includes("封装")) return 99;
+  if(s.includes("首尾帧")) return 12; if(s.includes("关键帧采样")) return 45;
+  if(s.includes("面部")) return 80; if(s.includes("保存")) return 98;
+  if(s==="完成") return 100; return 3;
+};
+
+async function api(path, body){
+  const opt = body===undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  if(!r.ok){ let t=await r.text(); try{ t=JSON.parse(t).detail||t; }catch(e){} throw new Error(t); }
+  return r.json();
+}
+
+async function boot(){
+  const m = await api("/api/meta");
+  $("lora").innerHTML = m.loras.map(l=>`<option value="${l}">${l}</option>`).join("");
+  const pref = m.loras.find(l=>l.includes("Velina_ZZZ")) || m.loras[0];
+  if(pref) $("lora").value = pref;
+  $("pos").value = m.defaults.positive;
+  $("neg").value = m.defaults.negative;
+  $("motion").value = m.defaults.motion;
+  $("model").innerHTML = (m.models||[]).map(x=>`<option value="${x.id}">${x.label}</option>`).join("") || `<option value="q4">Dasiwa Q4</option>`;
+  try{
+    S.presets = await api("/api/presets");
+    $("preset").innerHTML = `<option value="">套用预设…</option>` +
+      S.presets.map(p=>`<option value="${p.id}">${p.label}</option>`).join("");
+  }catch(e){}
+  try{
+    const dv = await api("/api/drivers");
+    $("driver").innerHTML = `<option value="">手动上传…</option>` +
+      dv.map(d=>`<option value="${d.name}">${d.name}（${d.w}×${d.h}）</option>`).join("");
+  }catch(e){}
+  $("tabBox").innerHTML = (m.paradigms||[]).map(p=>`
+    <button data-p="${p.id}" title="${p.note||''}"
+      class="tab py-2 rounded-lg text-[11px] ${p.enabled?'':'off'}">${p.label}</button>`).join("");
+  document.querySelectorAll("#tabBox .tab").forEach(b=>{
+    const p=(m.paradigms||[]).find(x=>x.id===b.dataset.p);
+    if(p && !p.enabled){ b.onclick=()=>alert(p.label+"："+p.note); return; }
+    b.onclick=()=>setParadigm(b.dataset.p);
+  });
+  document.querySelectorAll("#batchBox .bt").forEach(b=>b.onclick=()=>{
+    S.batch=+b.dataset.b;
+    document.querySelectorAll("#batchBox .bt").forEach(x=>{x.className="bt flex-1 py-1.5 rounded-lg text-xs bg-slate-800";});
+    b.className="bt flex-1 py-1.5 rounded-lg text-xs bg-indigo-600";
+  });
+  setParadigm("flf");
+  await Promise.all([loadKeyframes(), loadVideos()]);
+  connectWS();
+}
+
+function setParadigm(p){
+  S.paradigm=p;
+  document.querySelectorAll("#tabBox .tab").forEach(b=>b.classList.toggle("on", b.dataset.p===p));
+  document.querySelectorAll(".pblock").forEach(el=>{
+    el.style.display = el.dataset.p.split(" ").includes(p) ? "" : "none";
+  });
+  $("endWrap").style.display = (p==="flf") ? "" : "none";
+  $("startLabel").textContent = p==="ref2v" ? "角色参考图" : "起始帧";
+  $("promptLabel").textContent = p==="t2v" ? "画面提示词" : (p==="ref2v" ? "场景 / 动作提示词" : "动作提示词");
+  $("engine").textContent = ENGINE[p]||"";
+  $("btnB").textContent = BTN[p]||"生成";
+  syncMode();
+}
+function syncMode(){ $("endWrap").style.display = (S.paradigm==="flf" && !$("loopChk").checked) ? "" : "none"; }
+
+async function loadKeyframes(){
+  const items = await api("/api/keyframes");
+  const g = $("kgrid");
+  if(!items.length){ g.innerHTML = `<div class="col-span-3 text-xs text-slate-600 py-6 text-center">还没有关键帧</div>`; return; }
+  g.innerHTML = items.map(it=>`
+    <div class="thumb rounded-lg overflow-hidden group relative">
+      <img src="${it.url}" class="w-full aspect-[480/832] object-cover" loading="lazy" />
+      <div class="absolute inset-x-1 bottom-1 flex gap-1 opacity-0 group-hover:opacity-100 transition">
+        <button onclick="pick('start','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-indigo-600/90 hover:bg-indigo-500 text-[10px]">起</button>
+        <button onclick="pick('end','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-fuchsia-600/90 hover:bg-fuchsia-500 text-[10px]">终</button>
+      </div>
+    </div>`).join("");
+}
+
+async function loadVideos(){
+  const items = await api("/api/videos");
+  const g = $("vgrid");
+  if(!items.length){ g.innerHTML = `<div class="col-span-2 text-xs text-slate-600 py-6 text-center">还没有成片</div>`; return; }
+  g.innerHTML = items.map(it=>`
+    <div class="thumb rounded-lg overflow-hidden">
+      <video src="${it.url}" loop muted autoplay playsinline controls class="w-full aspect-[960/1664] object-cover bg-black"></video>
+      <div class="px-2 py-1.5 flex items-center justify-between gap-1">
+        <span class="text-[10px] text-slate-400 truncate" title="${it.name}">${it.name}</span>
+        <span class="flex gap-1 shrink-0">
+          <button onclick="dubVideo('${it.name}')" class="text-[10px] text-fuchsia-400 hover:text-fuchsia-300">配音</button>
+          <button onclick="reveal('${it.name}')" class="text-[10px] text-slate-500 hover:text-slate-300">定位</button>
+        </span>
+      </div>
+    </div>`).join("");
+}
+
+function pick(which, rel, url){
+  S[which]=rel;
+  const img=$(which==="start"?"imgStart":"imgEnd"), slot=$(which==="start"?"slotStart":"slotEnd");
+  const empty=$(which==="start"?"emptyStart":"emptyEnd");
+  img.src=url; img.classList.remove("hidden"); empty.classList.add("hidden");
+  slot.classList.add(which==="start"?"sel":"selend");
+  if(which==="end" && S.paradigm==="flf"){ $("loopChk").checked=false; syncMode(); }
+}
+
+function uploadTo(which){
+  const inp=$("filePick"); inp.value="";
+  inp.onchange=async()=>{
+    const f=inp.files[0]; if(!f) return;
+    try{
+      const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f});
+      if(!r.ok) throw new Error(await r.text());
+      const d=await r.json();
+      pick(which, d.rel, d.url);
+    }catch(e){ alert("上传失败："+e.message); }
+  };
+  inp.click();
+}
+
+function applyPreset(){
+  const id=$("preset").value; if(!id) return;
+  const p=S.presets.find(x=>x.id===id); if(!p) return;
+  if(p.lora) $("lora").value=p.lora;
+  $("strength").value=p.strength; $("sv").textContent=p.strength;
+  $("pos").value=p.positive; $("neg").value=p.negative;
+  S.checkpoint=p.checkpoint;
+  $("preset").value="";
+}
+
+function pickDriver(){
+  const v=$("driver").value;
+  if(!v){ S.driverName=null; $("driveName").value=""; return; }
+  S.driverName=v; S.drive=null; $("driveName").value=v;
+}
+
+function uploadVideo(){
+  const inp=$("filePick"); inp.value=""; inp.accept="video/*";
+  inp.onchange=async()=>{
+    const f=inp.files[0]; if(!f) return;
+    try{
+      const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f});
+      if(!r.ok) throw new Error(await r.text());
+      const d=await r.json();
+      S.drive=d.name; S.driverName=null; $("driver").value=""; $("driveName").value=d.name;
+    }catch(e){ alert("上传失败："+e.message); }
+    inp.accept="image/*";
+  };
+  inp.click();
+}
+
+async function dubVideo(name){
+  try{
+    const r=await api("/api/dub",{video:name});
+    alert("配音任务已提交（"+r.duration.toFixed(2)+" 秒）。\n完成后成片库会出现「_音效.mp4」。");
+  }catch(e){ alert("提交失败："+e.message); }
+}
+
+async function genKeyframes(){
+  if(S.busy) return;
+  S.busy=true; $("btnA").disabled=true; $("btnA").textContent="抽卡中…";
+  try{
+    await api("/api/keyframe", {
+      prompt:$("pos").value, negative:$("neg").value,
+      lora:$("lora").value, strength:+$("strength").value,
+      checkpoint:S.checkpoint||null,
+      batch:S.batch, seed:$("seedA").value?+$("seedA").value:null,
+      steps:+$("steps").value, cfg:+$("cfg").value
+    });
+  }catch(e){ alert("提交失败："+e.message); resetBtns(); }
+}
+
+async function genVideo(){
+  if(S.busy) return;
+  const p=S.paradigm;
+  const body={ paradigm:p, prompt:$("motion").value, negative:$("neg").value,
+               seed:$("seedB").value?+$("seedB").value:null };
+  if(p==="t2v"){ body.width=+$("t2vW").value; body.height=+$("t2vH").value; body.length=+$("t2vL").value; }
+  else{
+    if(!S.start){ alert("请先选或上传一张图"); return; }
+    body.image_rel=S.start;
+    if(p==="flf"){
+      const loop=$("loopChk").checked;
+      body.mode=loop?"loop":"transition";
+      if(!loop){ if(!S.end){ alert("A→B 过渡需要结束帧"); return; } body.end_image_rel=S.end; }
+    }
+    if(p==="i2v"||p==="flf") body.model=$("model").value;
+    if(p==="animate"){
+      if(S.driverName){ body.driver_name=S.driverName; }
+      else if(S.drive){ body.driving_video=S.drive; }
+      else { alert("请选择内置驱动素材或上传 MP4"); return; }
+      body.width=464; body.height=816; body.length=33;
+    }
+    if(p==="h3"){
+      body.width=+$("h3W").value; body.height=+$("h3H").value; body.length=+$("h3L").value;
+      body.sound=$("h3Sound").value;
+    }
+  }
+  S.busy=true; $("btnB").disabled=true; $("btnB").textContent="生成中…";
+  try{ await api("/api/video", body); }
+  catch(e){ alert("提交失败："+e.message); resetBtns(); }
+}
+
+function resetBtns(){
+  S.busy=false;
+  $("btnA").disabled=false; $("btnA").textContent="开始抽卡";
+  $("btnB").disabled=false; $("btnB").textContent=BTN[S.paradigm]||"生成";
+}
+
+function renderStatus(s){
+  $("pill").textContent = s.status==="running"?"运行中":s.status==="done"?"已完成":s.status==="error"?"失败":"空闲";
+  $("pill").className = "px-3 py-1 rounded-full text-xs " + (
+    s.status==="running"?"bg-indigo-600/20 text-indigo-300":
+    s.status==="done"?"bg-emerald-600/20 text-emerald-300":
+    s.status==="error"?"bg-rose-600/20 text-rose-300":"bg-slate-800 text-slate-400");
+  $("stage").textContent = s.error ? ("失败："+s.error) : (s.stage||"空闲");
+  $("bar").style.width = pctFor(s.stage)+"%";
+  $("elapsed").textContent = s.elapsed ? s.elapsed.toFixed(0)+" s" : "";
+  if((s.status==="done"||s.status==="error") && S.lastStatus==="running"){
+    resetBtns();
+    if(s.kind==="keyframe") loadKeyframes();
+    if(s.kind==="video") loadVideos();
+  }
+  S.lastStatus=s.status;
+}
+
+function connectWS(){
+  try{
+    const ws=new WebSocket(`ws://${location.host}/ws`);
+    ws.onmessage=ev=>renderStatus(JSON.parse(ev.data));
+    ws.onclose=()=>setTimeout(connectWS,2000);
+  }catch(e){ setInterval(async()=>renderStatus(await api("/api/status")),1000); }
+}
+
+async function reveal(name){
+  try{ await api("/api/reveal",{name}); }catch(e){ alert(e.message); }
+}
+
+boot().catch(e=>alert("初始化失败："+e.message));
+</script>
+</body>
+</html>

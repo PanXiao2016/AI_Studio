@@ -1,0 +1,17 @@
+# AI Studio 直接运行依赖
+#
+# 依赖清单来源：ast 扫描 D:\AI_Studio 下全部 .py 的非标准库 import（排除 .venv/__pycache__/data）
+#   app.py            -> fastapi, pydantic, uvicorn
+#   desktop.py        -> uvicorn, webview(=pywebview)
+#   wsclient.py       -> 无（socket/base64/os/json/struct 均为标准库）
+#   templates/build.py-> 无（json/os/urllib.request）
+# 结论：第三方依赖恰好 4 个，无隐藏依赖。
+#
+# 环境：Python 3.13.14
+# 验证：python -m pip check
+#       python -m pip install --dry-run -r requirements.txt
+
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pywebview==6.2.1

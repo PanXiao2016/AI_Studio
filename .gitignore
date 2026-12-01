@@ -1,0 +1,53 @@
+# ---- Python 虚拟环境（约 43MB / 2200+ 文件，由 requirements.txt 复现）----
+.venv/
+venv/
+env/
+
+# ---- Python 缓存与构建产物 ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# ---- 运行时数据（任务数据库，不入库）----
+data/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# ---- 日志 ----
+desktop.log
+*.log
+logs/
+
+# ---- 本地配置与密钥 ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# ---- 编辑器 / IDE ----
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ---- 操作系统 ----
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---- 生成产物（若将来输出目录改到项目内，防止误提交大文件）----
+*.mp4
+*.webm
+*.mov
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.flac
+*.wav
