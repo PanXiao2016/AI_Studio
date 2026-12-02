@@ -9,9 +9,16 @@
 - B3-2（crop_x 裁切滑块）提交：`6a390b7`
 - B3-3（60 秒循环合成）提交：`512ecb2`
 - B4-1（SDXL 同底模 Img2Img）提交：`99285a7`
-- B4-2（Qwen-Image-2.1 Base 指令编辑）提交：本轮提交，`git log -1` 可查
+- B4-2（Qwen-Image-2.1 Base 指令编辑）提交：`97d18a7`（架构总监已正式签收）
+- B4-2-R1（零 GPU 收尾与 Qoder 接管）提交：本轮提交，`git log -1` 可查
 - 最新 main 以 `git rev-parse HEAD` 为准
 - GitHub 仓库：`PanXiao2016/AI_Studio`（Private）
+
+## 1.1 实施通道与治理（B4-2-R1 起生效）
+
+- **本地实施 Agent 已正式切换为 Qoder**，负责源码检查、代码修改、测试、文档维护和 Git 操作。
+- **原 DSH 实施通道永久停用**，不得再调用 DSH 或将任务转交 DSH。
+- 架构总监（Gemini）：项目方向、范围和授权决策；**GPT-6 继续担任技术组长**：技术方案、实施指导和验收审查。
 
 ## 2. B2 队列内核冻结
 
@@ -113,3 +120,37 @@ B4-2 遗留：Qwen 指令编辑的 **Peak VRAM 尚未取到实测值**；Qwen �
 - 新 Agent 顺序：① 先读本文件；② 再读当前任务所属阶段的验收报告；
   ③ 改功能前先 `git show <sha>` 看对应 Commit 的实际代码；④ 不重复历史已完成的实测；
   ⑤ 不把未验证事项标记成通过
+
+## 9. B4-2-R1：零 GPU 收尾与 Qoder 接管（2026-12-02）
+
+基线 `main@97d18a7536b2aba2345f54ca2dcb234b8c2f3117`，全程 **0 次 GPU 生成、0 次
+`enqueue_task`、0 次 ComfyUI `/prompt`**；B2 队列封存边界未修改（`app.py` 本轮零改动）。
+详细证据见 `B4-2_ACCEPTANCE_REPORT.md` 第 8 节。
+
+1. **probe 完整调用链安全核查：通过（只读安全）**。`qwen_edit_probe`（app.py:2230）→
+   `build_qwen_workflow`（app.py:2126）及全部辅助函数逐一追踪：仅模板读取、JSON 解析、
+   声明式绑定、参数/组件校验与内存深拷贝组装；唯一外部请求是 `GET /object_info`
+   （`object_info` app.py:1224 → `http_json` payload=None 即 GET）。无 enqueue_task、
+   无 `/prompt`、无数据库/文件写入、无 execution_owner/任务状态改动；`vram_guard`
+   （含 `/free`）唯一调用点在 Worker 内（app.py:897），不在 probe 链上。
+2. **Qwen 输出尺寸口径**：由工作流按输入图片及内部缩放规则自动确定，**不承诺固定
+   832×1248**。前端 `index.html` Qwen 面板静态「832 × 1248」已改为自适应说明并保留
+   实测案例（480×832 输入 → 768×1344 输出）；未新增宽高输入框，未改工作流/采样默认值。
+   模板 `ui_defaults` 中 width/height 仍为只读展示登记（按红线未改模板），前端不渲染该两值。
+3. **无 GPU 运行期自检（复用运行中的 8090 服务，未重启）**：
+   - `GET /api/qwen_edit/meta` → 200，`bindings_ok=true`、`components_ok=true`，
+     引擎 `qwen21_instruction_edit`，三组件硬绑定正确。
+   - `POST /api/qwen_edit/probe` → 200，`dry=true`、6 节点、角色映射与 B4-2 报告一致、
+     中文指令 UTF-8 往返完好；调用前后任务列表逐字节一致（9 条）、ComfyUI 队列 0/0、
+     `studio.db`/`-wal`/`-shm` 大小与 mtime 不变、两份模板 SHA256 不变、画廊 13 张无新增。
+     （首次请求因客户端 shell 编码导致 body 解析 400，未触及业务逻辑；改用 UTF-8 文件体重试成功。）
+   - **非法参数拦截**：`POST /api/qwen_edit` 带 `denoise:0.45` → 400
+     `qwen_param_not_allowed`（`unknown=["denoise"]`），在 `enqueue_task` 之前拒绝
+     （白名单校验 app.py:1966 先于入队 app.py:2252）；前后队列/DB 零变化。
+   - **SDXL/Qwen 路由共存**：SDXL 原有路由全部保留（`GET /api/meta` 实测 200），
+     Qwen 三路由独立注册于 `/api/qwen_edit*`，无同路径同方法冲突；Qwen 独立模板、
+     独立参数，不继承 SDXL denoise/checkpoint/lora。
+4. **前端静态检查（脚本级）**：Qwen 面板/原图选择/快捷指令/画廊「发送至 Qwen 编辑」/
+   SDXL 面板与「发送至改图」入口全部在位；内联 JS `node --check` 通过；本轮 diff 仅
+   `index.html` 尺寸文案 2 行。**未做真实浏览器点击验收，未做真实 GPU 生成验收**。
+5. `.workbuddy-ai/` 保留未动（未跟踪目录，不入库）。

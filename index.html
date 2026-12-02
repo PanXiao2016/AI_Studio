@@ -302,9 +302,9 @@
         <div class="rounded-xl bg-[#0f131b] border border-[#2a3242] p-3 mb-3">
           <div class="flex items-center justify-between text-[11px]">
             <span class="text-slate-400">输出尺寸</span>
-            <span class="text-slate-200 tabular-nums">832 × 1248</span>
+            <span class="text-slate-200">自适应（跟随原图）</span>
           </div>
-          <p class="text-[10px] text-slate-600 mt-1">由原图 + 参考缩放 1024 决定，引擎侧无 width/height 旋钮；不提供虚假尺寸输入。</p>
+          <p class="text-[10px] text-slate-600 mt-1">输出尺寸由 Qwen 工作流根据输入图片及内部缩放规则自动确定，当前不支持手动指定宽高。实测示例：480×832 输入，实际输出 768×1344。</p>
           <div class="flex items-center justify-between text-[11px] mt-2">
             <span class="text-slate-400">组件</span>
             <span class="text-slate-300">int8_convrot · vae_bf16 · qwen3vl_8b</span>

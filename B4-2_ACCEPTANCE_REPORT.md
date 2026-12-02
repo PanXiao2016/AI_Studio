@@ -240,3 +240,98 @@ curl -X POST http://127.0.0.1:8090/api/qwen_edit -H "Content-Type: application/j
  "instruction":"将人物的表情调整为自然、温柔的微笑，保持人物身份、发型、服装、整体画风与构图尽可能一致，不要改变其他无关细节。",
  "negative":"","steps":20,"cfg":2.5,"seed":520004}'
 ```
+
+## 8. B4-2-R1：零 GPU 收尾检查与 Qoder 接管（2026-12-02）
+
+| 项 | 值 |
+|---|---|
+| 实施 Agent | **本地 Qoder**（原 DSH 实施通道永久停用；GPT-6 继续担任技术组长） |
+| 检查基线 | `main@97d18a7536b2aba2345f54ca2dcb234b8c2f3117`（分支 main，工作区无已跟踪修改，`.workbuddy-ai/` 存在且保留） |
+| GPU 生成次数 | **0**（`enqueue_task` 0 次、ComfyUI `/prompt` 0 次） |
+| 服务状态 | 8090 运行中（PID 28752）；**未重启**——`app.py` 本轮零改动、`index.html` 由 `FileResponse` 每请求读盘（app.py:1353），复用现有服务最安全；检查时无执行中/排队任务 |
+| 本轮代码改动 | 仅 `index.html` 尺寸文案 2 行（见 8.3）；`app.py`、模板、工作流、模型、素材零改动 |
+
+### 8.1 /api/qwen_edit/probe 完整调用链安全核查（源码静态检查）
+
+追踪范围：路由函数 + 全部直接与间接辅助函数（非关键词搜索结论）。
+
+| 检查项 | 核查结论 | 代码证据（app.py 行号） |
+|---|---|---|
+| 模板读取 | 只读 open + 进程内缓存 `_TPL_CACHE` | `load_engine_template` 1816–1830 |
+| 工作流解析 | `json.load` 纯内存 | 1823–1826 |
+| 声明式节点映射 | 纯字典操作，无写 | `resolve_bindings` 1875–1916 / `resolve_role` 1839–1872 / `_node_role` 1833 |
+| 参数校验 | 白名单+类型+范围，纯内存，违规抛 400 | `validate_qwen_params` 1957–2022（未知字段拒绝 1966–1970） |
+| 组件校验 | `os.path.isfile` + `/object_info` combo 查表，只读 | `check_components` 1919–1943 |
+| enqueue_task | **不在调用链上**；全文件 8 个调用点（1517/1573/1698/1722/1743/1786/2252/2297）均属生成路由 | probe 链 2230–2237 → 2126–2180 逐行核对 |
+| ComfyUI /prompt | **不在调用链上**；全文件唯一 POST `/prompt` 在 Worker 内 | 902（`_worker_once`） |
+| 数据库写入 | 无；probe 链不触及 TaskStore/STORE | 2230–2237、2126–2180 |
+| 文件写入 | 无；原图校验仅 stat（`safe_resolve` 1151–1221、`_qwen_input_image` 2105–2123）；组装在 `json.loads(json.dumps(...))` 深拷贝上进行，模板缓存不被污染 | 2031 |
+| 其他间接副作用 | 唯一外部请求 `GET /object_info`（`http_json` payload=None 走无 data 的 GET，1122–1128；缓存写仅内存 `_OI`）；`vram_guard`（含 `/free`）唯一调用点 897 在 Worker 内，不在 probe 链；`image_node` 1603 纯字符串；seed 随机为内存 `random.randint` | 1224–1228、1273–1293、897 |
+
+**结论：probe 完整调用链只读安全**（模板读取/解析/绑定/校验/内存组装），无任何入队、
+生成、持久化或状态副作用。app 无 middleware、无重复路由注册（全量 `@app.*` 注册表核对）。
+
+### 8.2 无 GPU 运行期自检（运行时只读接口 + 一次入队前拒绝测试）
+
+测试前快照：B2 任务 9 条（8 succeeded / 1 canceled，0 活动）；ComfyUI `/queue`
+running=0 pending=0；`data/studio.db` 36864 B（mtime 1796177193.66）、`-wal` 1396712 B
+（mtime 1796220231.75）、`-shm` 32768 B；模板 `workflow.json` SHA256 `b2a2c5f1…6804e`、
+`workflow_tp.json` SHA256 `ae63885d…30d1`；画廊 Keyframes 13 个文件。
+
+| 检查 | HTTP | 结果 |
+|---|---|---|
+| `GET /api/qwen_edit/meta` | **200** | `bindings_ok=true`、`components_ok=true`、engine `qwen21_instruction_edit`、family `qwen_image_2.1`；组件 unet=`qwen_image_2.1_int8_convrot` / clip=`qwen3vl_8b_int8_convrot` / vae=`qwen_image_2.1_vae_bf16`；`lora_supported=false`、Qwen 候选 10 个；无异常 |
+| `POST /api/qwen_edit/probe`（真实图 `Keyframes/Velina_480x832_00010_.png` + 中文指令 + seed 520004） | **200** | `dry=true`；6 节点；`role_nodes={input_image:2, components_loader:1, instruction_encoder:3, sampler:4, decode:5, save:6}` 与第 2.2 节一致；params 全部落位（20/2.5/er_sde/beta/1024/seed 520004）；中文指令 UTF-8 往返完好（17 字）；sampler `denoise=1.0`、输出前缀 `Keyframes/Velina_qwen_edit` 模板固定 |
+| probe 前后对比 | — | 任务列表**逐字节一致**（9 条）；ComfyUI 队列 0/0；db/-wal/-shm 大小与 mtime **完全不变**；两模板 SHA256 不变；画廊 13 个文件、max mtime 不变 → **无任何文件或数据库变化** |
+| `POST /api/qwen_edit` 带非法 `denoise:0.45`（真实图 + 非空无害指令） | **400** | `reason=qwen_param_not_allowed`、`unknown=["denoise"]`；静态前提已确认：Pydantic `extra="allow"`（2091）放行至白名单校验（1966），先于 `enqueue_task`（2252），校验前无任何持久化副作用；前后任务总量/排队/执行均无增加，DB 三文件零变化 |
+| `GET /api/meta`（SDXL） | **200** | SDXL 元信息正常（loras 32 项），原有路由未被 Qwen 覆盖 |
+| `GET /`（前端） | **200** | 运行中服务已直接提供修正后文案（无需重启），全文无 `1248` |
+
+过程记录（如实）：probe 首次请求返回 400 `"There was an error parsing the body"`，
+原因是 Windows shell 传参把中文请求体转码，属**客户端编码问题**，请求未触及业务逻辑
+（前后队列/DB 已核验零变化）；改用 Python 写 UTF-8 请求体文件 + `curl --data-binary @file`
+重试后 200。非法参数测试仅发送 **1 次**，未发送任何能通过校验的有效生成请求。
+
+### 8.3 前端尺寸文案修正（源码静态检查 + 脚本级验证）
+
+- `index.html` Qwen2.1 指令编辑面板：静态「832 × 1248」→「自适应（跟随原图）」；
+  说明文案改为「输出尺寸由 Qwen 工作流根据输入图片及内部缩放规则自动确定，当前不支持
+  手动指定宽高。实测示例：480×832 输入，实际输出 768×1344。」（保留实测案例）
+- 本轮 `git diff` 恰为该显示块 2 行；未新增宽高输入框；`genQwen` 提交体无
+  width/height/denoise；SDXL 面板、原图选择、快捷指令、画廊「发送至 Qwen 编辑」与
+  「发送至改图」入口经结构检查全部在位；内联 JS 通过 `node --check`。
+- 全文搜索确认 `index.html` 已无 `1248` 残留。
+- **遗留说明**：模板 `workflow_tp.json` 的 `ui_defaults` 仍登记 width 832 / height 1248
+  作为只读展示（meta 接口会原样返回），按红线本轮未改模板；前端 `loadQwenMeta` 只渲染
+  steps/cfg/sampler，不渲染该两值，不构成固定输出承诺。是否调整模板展示值留待后续授权。
+
+### 8.4 SDXL/Qwen 路由共存（源码注册表核对 + 只读接口）
+
+- SDXL 原有路由全部保留：`/api/meta`、`/api/keyframe`(1493)、`/api/img2img`(1537)、
+  `/api/keyframes`、`/api/videos`、`/api/status`、`/api/tasks*`、`/api/upload`、`/api/video` 等。
+- Qwen 三路由独立注册：`GET /api/qwen_edit/meta`(2183)、`POST /api/qwen_edit/probe`(2230)、
+  `POST /api/qwen_edit`(2240)；全文件无同路径同方法重复注册，无覆盖。
+- Qwen 使用独立模板目录与独立参数表；`denoise/checkpoint/lora/strength/width/height` 等
+  SDXL 字段被白名单拒绝（本轮实测 denoise；其余见第 3.1/3.3 节历史矩阵）。
+- SDXL 工作流与 `gen_keyframe`/`gen_img2img` 本轮零改动（git diff 仅 index.html）。
+
+### 8.5 证据分级与未执行项
+
+| 结论 | 证据类型 |
+|---|---|
+| probe 调用链只读安全 | 源码静态检查（逐函数追踪）+ 运行期前后快照零变化 |
+| meta/probe 可用、非法参数入队前拒绝 | 运行时只读接口 + 一次无 GPU 参数校验测试（HTTP 状态码 + 队列/DB 对比） |
+| 路由共存、SDXL 无回归 | 源码注册表核对 + 只读 meta 200（**未实跑 SDXL 生成**） |
+| 前端文案与结构完整 | 源码静态检查 + `node --check`（**未做真实浏览器点击验收**） |
+
+**本轮未执行、不得视为通过**：真实浏览器交互验收；真实 GPU 生成验收（含 Qwen 与 SDXL）；
+Peak VRAM 实测（沿用第 4.5 节缺口）。本轮未修改 B2 队列封存边界（`app.py` 零改动）。
+
+### 8.6 遗留风险
+
+1. probe 首次 400 暴露的是**调用方编码问题**而非服务缺陷，但提示后续中文 API 测试应
+   统一走 UTF-8 文件体，避免 shell 转码。
+2. 模板 `ui_defaults` 的 832×1248 只读展示值与前端新文案口径并存（前端不渲染，无用户
+   误导；如需彻底统一需另行授权改模板）。
+3. 真实浏览器点击验收与 SDXL 运行级回归仍缺（沿袭第 6 节第 2、3 条）。
+4. Peak VRAM 无实测值（沿袭第 6 节第 1条），须新授权后采样。
