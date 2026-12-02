@@ -7,6 +7,7 @@
 """
 import asyncio
 import hashlib
+from collections import deque
 import json
 import os
 import random
@@ -21,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import uvicorn
@@ -54,6 +55,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(HERE, "data", "studio.db")
 SCHEMA_VERSION = 1
 TERMINAL_STATES = frozenset(("succeeded", "failed", "canceled", "orphaned"))
+ACTIVE_STATES = frozenset(("queued", "submitting", "submitted", "running", "muxing",
+                           "unknown_unreachable"))
+MAX_QUEUE = 16                 # 排队容量上限；满时返回 409 queue_full
+TASK_WAIT_S = 3600.0           # Worker 等待单任务终态的上限
 LEGACY_ORPHAN_ERROR = ("执行结果无法确认，并非已确认失败；"
                        "请查询 /api/tasks/{task_id} 获取真实状态。")
 LEGACY_UNREACHABLE_ERROR = ("ComfyUI 当前不可达，执行结果尚无法确认；"
@@ -110,14 +115,16 @@ app.mount("/input", StaticFiles(directory=INPUT_ROOT), name="input")
 _lock = threading.Lock()
 STATE = {"prompt_id": None, "kind": None, "node": None, "stage": "空闲",
          "status": "idle", "started": None, "error": None, "last": None}
-PROMPTS = {}
-DUB = {}
 _OI = {"data": None, "ts": 0}
 
 # ---- P1-2 / B1：运行时任务索引（非真相源）----
 TASKS = {}        # task_id -> TaskRecord，仅活动 / 待对账任务
 PID_INDEX = {}    # prompt_id -> task_id
 STORE = None      # TaskStore 实例，由 _startup 初始化
+QUEUE = deque()   # task_id FIFO 队列
+QUEUE_CV = threading.Condition()   # 队列生产者/Worker 同步
+_TASK_CV = threading.Condition()   # 任务终态通知
+LEGACY_CURRENT_ID = None           # 旧前端当前展示任务的 task_id
 
 
 @dataclass
@@ -401,6 +408,358 @@ def legacy_view(task, now=None):
     return out
 
 
+# ---- P1-2 / B2：持久化队列 + 单 Worker ----
+
+def _task_params(task):
+    try:
+        return json.loads(task.params_json) if task.params_json else {}
+    except Exception:
+        return {}
+
+
+def task_api(task):
+    return _task_params(task).get("api", {})
+
+
+def task_dub(task):
+    return _task_params(task).get("dub", {})
+
+
+def notify_terminal():
+    with _TASK_CV:
+        _TASK_CV.notify_all()
+
+
+def choose_legacy_task():
+    """多任务时旧前端展示哪一个：优先活动任务中最新的，否则最近终态。"""
+    active = [t for t in TASKS.values() if t.status in ACTIVE_STATES]
+    if active:
+        return max(active, key=lambda t: t.created_at)
+    rows = STORE.list_tasks(limit=1) if STORE is not None else []
+    return rows[0] if rows else None
+
+
+def publish_legacy(task=None):
+    """用 legacy_view 更新旧 STATE 投影；兼容值不写 DB、不参与调度。"""
+    global LEGACY_CURRENT_ID
+    if task is None:
+        task = choose_legacy_task()
+    if task is None:
+        return
+    LEGACY_CURRENT_ID = task.task_id
+    view = legacy_view(task)
+    with _lock:
+        STATE.update(view)
+
+
+def set_task_status(task_id, status, **fields):
+    t = STORE.get(task_id) if STORE is not None else None
+    if t is None:
+        return None
+    t.status = status
+    for k, v in fields.items():
+        if hasattr(t, k):
+            setattr(t, k, v)
+    STORE.update(t)
+    publish_legacy(t)
+    if status in TERMINAL_STATES:
+        notify_terminal()
+    return t
+
+
+def enqueue_task(kind, paradigm, api, request_params, workflow_id="", workflow_sha="",
+                 seed=None, dub=None):
+    """登记任务 → 持久化 queued → 入队 → 202。DB 成功后才放入队列。"""
+    if STORE is None:
+        raise HTTPException(503, "任务存储未就绪")
+    with QUEUE_CV:
+        if len(QUEUE) >= MAX_QUEUE:
+            raise HTTPException(409, {"reason": "queue_full", "queue_len": len(QUEUE),
+                                      "max": MAX_QUEUE})
+    payload = {"request": request_params or {}, "api": api or {}}
+    if dub:
+        payload["dub"] = dub
+    task = TaskRecord(kind=kind, paradigm=paradigm, workflow_id=workflow_id,
+                      workflow_sha=workflow_sha,
+                      params_json=json.dumps(payload, ensure_ascii=False),
+                      seed=seed, status="queued", stage="排队中")
+    STORE.insert(task)                       # 先 DB 提交
+    with QUEUE_CV:                           # 再入内存队列
+        QUEUE.append(task.task_id)
+        QUEUE_CV.notify()
+    resp = {"task_id": task.task_id, "status": "queued", "position": len(QUEUE),
+            "kind": kind}
+    if dub and "duration" in dub:
+        resp["duration"] = dub["duration"]
+    return JSONResponse(status_code=202, content=resp)
+
+
+def wait_terminal(task_id):
+    deadline = time.time() + TASK_WAIT_S
+    while time.time() < deadline:
+        t = STORE.get(task_id)
+        if t is None or t.status in TERMINAL_STATES:
+            return
+        with _TASK_CV:
+            _TASK_CV.wait(timeout=1.0)
+
+
+def _dub_mux_task(task_id, audio):
+    """混流上下文全部来自 TaskRecord，不使用全局 DUB。"""
+    task = STORE.get(task_id)
+    if task is None:
+        return
+    info = task_dub(task)
+    src = info.get("video", "")
+    stem = os.path.splitext(os.path.basename(src))[0]
+    out = os.path.join(OUT_ROOT, stem + "_音效.mp4")
+    try:
+        audio_abs = os.path.join(OUT_ROOT, audio.get("subfolder", ""), audio["filename"])
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", MUX_PS1, "-Video", src, "-Audio", audio_abs,
+                            "-Out", out], capture_output=True, text=True, timeout=600)
+        ok = r.returncode == 0 and os.path.isfile(out)
+        task.mux_state = "done" if ok else "error"
+        task.mux_output = os.path.basename(out) if ok else None
+        task.status = "succeeded" if ok else "failed"
+        task.error = None if ok else (r.stderr or "")[-300:]
+        if ok:
+            task.outputs_json = json.dumps(
+                [{"filename": os.path.basename(out), "type": "output"}], ensure_ascii=False)
+    except Exception as e:
+        task.mux_state = "error"
+        task.status = "failed"
+        task.error = str(e)[:300]
+    task.finished_at = time.time()
+    STORE.update(task)
+    publish_legacy(task)
+    notify_terminal()
+
+
+def finish_task(task_id, ok, error=None):
+    task = STORE.get(task_id)
+    if task is None or task.status in TERMINAL_STATES or task.status == "muxing":
+        return
+    outputs, audio = [], None
+    for attempt in range(4):
+        try:
+            h = http_json("/history/" + str(task.prompt_id)).get(task.prompt_id, {})
+            for _nid, o in h.get("outputs", {}).items():
+                for key in ("images", "gifs"):
+                    outputs.extend(o.get(key, []))
+                if o.get("audio"):
+                    audio = o["audio"][0]
+        except Exception:
+            pass
+        if not (ok and task.kind == "dub" and audio is None):
+            break
+        time.sleep(1.0)
+
+    task.outputs_json = json.dumps(outputs, ensure_ascii=False)
+    if ok and task.kind == "dub" and audio:
+        task.mux_state = "pending"
+        task.status = "muxing"
+        task.stage = "混流中"
+        STORE.update(task)
+        publish_legacy(task)
+        threading.Thread(target=_dub_mux_task, args=(task_id, audio), daemon=True).start()
+        return
+
+    task.status = "succeeded" if ok else "failed"
+    task.stage = "完成" if ok else "失败"
+    task.error = error
+    task.finished_at = time.time()
+    STORE.update(task)
+    publish_legacy(task)
+    notify_terminal()
+
+
+def process_event(msg):
+    """WS 事件按 prompt_id → task_id 路由，不依赖单一 STATE.prompt_id。"""
+    typ = msg.get("type")
+    data = msg.get("data", {}) or {}
+    pid = data.get("prompt_id")
+    if not pid:
+        return
+    task_id = PID_INDEX.get(pid)
+    if not task_id:
+        return
+    task = STORE.get(task_id) if STORE is not None else None
+    if task is None or task.status in TERMINAL_STATES or task.status == "muxing":
+        return
+    if typ == "executing":
+        node = data.get("node")
+        if node is None:
+            finish_task(task_id, True)
+            return
+        now = time.time()
+        if not task.started_at:
+            task.started_at = now
+            task.status = "running"
+        task.node = str(node)
+        try:
+            table = stage_table(task.kind, task.paradigm)
+            task.stage = table.get(str(node), task.stage)
+        except Exception:
+            pass
+        try:
+            tl = json.loads(task.timeline_json) if task.timeline_json else []
+        except Exception:
+            tl = []
+        tl.append({"node": str(node), "t": round(now - (task.started_at or now), 2)})
+        task.timeline_json = json.dumps(tl)
+        STORE.update(task)
+        publish_legacy(task)
+    elif typ == "execution_success":
+        finish_task(task_id, True)
+    elif typ == "execution_error":
+        finish_task(task_id, False, data.get("exception_message", "执行错误"))
+
+
+def poll_active_tasks():
+    """轮询兜底：只查仍需要追踪的任务。"""
+    if STORE is None:
+        return
+    for t in list(TASKS.values()):
+        if t.status in ("submitted", "running") and t.prompt_id:
+            try:
+                h = http_json("/history/" + t.prompt_id, timeout=15)
+                if t.prompt_id in h:
+                    finish_task(t.task_id, True)
+            except Exception:
+                pass
+
+
+def _worker_once():
+    """取一个任务并推进到等待终态；返回是否取到任务。"""
+    with QUEUE_CV:
+        if not QUEUE:
+            return False
+        task_id = QUEUE.popleft()
+    task = STORE.get(task_id) if STORE is not None else None
+    if task is None or task.status != "queued":
+        return True
+    if task.cancel_requested:
+        set_task_status(task_id, "canceled", finished_at=time.time())
+        return True
+
+    set_task_status(task_id, "submitting", stage="准备提交")
+    try:
+        guard = vram_guard()
+    except Exception as e:
+        guard = {"freed": False, "fallback": True, "reason": str(e)[:80]}
+
+    try:
+        res = http_json("/prompt", {"prompt": task_api(task), "client_id": CLIENT_ID})
+        pid = res["prompt_id"]
+        STORE.bind_prompt(task_id, pid, guard)   # DB 先，PID_INDEX 后
+        publish_legacy(STORE.get(task_id))
+    except HTTPException as e:
+        # 明确的 HTTP 拒绝：确定失败，不重试
+        set_task_status(task_id, "failed",
+                        error=f"提交被拒绝: {str(e.detail)[:300]}",
+                        finished_at=time.time())
+        return True
+    except Exception as e:
+        # 超时/断连：无法确认 ComfyUI 是否接受，不自动重提
+        set_task_status(task_id, "orphaned",
+                        error=f"提交结果不确定，未自动重提: {type(e).__name__}",
+                        finished_at=time.time())
+        return True
+
+    wait_terminal(task_id)
+    return True
+
+
+def worker_loop():
+    """唯一 GPU Worker：一次只处理一个任务，等终态后再取下一个。"""
+    while True:
+        with QUEUE_CV:
+            while not QUEUE:
+                QUEUE_CV.wait(timeout=1.0)
+        try:
+            _worker_once()
+        except Exception:
+            time.sleep(1.0)   # 单任务异常不得拖垮 Worker
+
+
+def cancel_task(task_id):
+    t = STORE.get(task_id) if STORE is not None else None
+    if t is None:
+        raise HTTPException(404, "任务不存在")
+    if t.status in TERMINAL_STATES:
+        raise HTTPException(409, {"reason": "already_terminal", "status": t.status})
+    if t.status == "queued":
+        with QUEUE_CV:
+            if task_id in QUEUE:
+                QUEUE.remove(task_id)
+        set_task_status(task_id, "canceled", finished_at=time.time())
+        return {"task_id": task_id, "status": "canceled"}
+    # 已提交/运行中：本批不调用全局 /interrupt，避免误伤其他调用者
+    raise HTTPException(409, {"reason": "cancel_running_unsupported",
+                              "message": "暂不支持取消已提交或运行中的任务"})
+
+
+def recover_tasks():
+    """启动对账；任何不确定都不自动重提。"""
+    if STORE is None:
+        return
+    try:
+        q = http_json("/queue", timeout=10)
+        live = {item[1] for item in q.get("queue_running", [])} \
+             | {item[1] for item in q.get("queue_pending", [])}
+    except Exception:
+        for t in STORE.list_tasks(limit=1000):
+            if t.status in ACTIVE_STATES and t.status != "queued":
+                set_task_status(t.task_id, "unknown_unreachable",
+                                stage="后端不可达，状态未知")
+        return
+
+    for t in STORE.list_tasks(limit=1000):
+        if t.status == "queued":
+            payload = _task_params(t)
+            if payload.get("api") and t.workflow_id:
+                with QUEUE_CV:
+                    QUEUE.append(t.task_id)
+            else:
+                set_task_status(t.task_id, "failed",
+                                error="参数快照缺失，无法恢复", finished_at=time.time())
+        elif t.status == "submitting":
+            set_task_status(t.task_id, "orphaned",
+                            error="提交阶段中断，未自动重提", finished_at=time.time())
+        elif t.status in ("submitted", "running", "unknown_unreachable"):
+            if not t.prompt_id:
+                set_task_status(t.task_id, "orphaned",
+                                error="无 prompt_id，无法对账", finished_at=time.time())
+                continue
+            if t.prompt_id in live:
+                PID_INDEX[t.prompt_id] = t.task_id
+                if t.status != "running":
+                    set_task_status(t.task_id, "running", stage="恢复追踪")
+                continue
+            try:
+                h = http_json("/history/" + t.prompt_id, timeout=10)
+                if t.prompt_id in h:
+                    finish_task(t.task_id, True)
+                else:
+                    set_task_status(t.task_id, "orphaned",
+                                    error="ComfyUI 队列与历史均无记录，等待人工确认",
+                                    finished_at=time.time())
+            except Exception:
+                set_task_status(t.task_id, "unknown_unreachable",
+                                stage="后端不可达，状态未知")
+        elif t.status == "muxing":
+            info = task_dub(t)
+            out = t.mux_output or info.get("mux_output")
+            if out and os.path.isfile(os.path.join(OUT_ROOT, out)):
+                set_task_status(t.task_id, "succeeded", finished_at=time.time())
+            else:
+                set_task_status(t.task_id, "orphaned",
+                                error="混流结果缺失，等待人工确认", finished_at=time.time())
+    with QUEUE_CV:
+        QUEUE_CV.notify_all()
+
+
 def http_json(path, payload=None, timeout=120):
     url = COMFY + path
     if payload is None:
@@ -565,24 +924,6 @@ def vram_guard(threshold_gb=4.0):
                     "reason": str(e)[:80]}
 
 
-def submit_api(kind, api, paradigm=None):
-    guard = vram_guard()
-    res = http_json("/prompt", {"prompt": api, "client_id": CLIENT_ID})
-    if res.get("node_errors"):
-        raise HTTPException(400, json.dumps(res["node_errors"], ensure_ascii=False)[:800])
-    pid = res["prompt_id"]
-    with _lock:
-        PROMPTS[pid] = kind
-        STATE.update({"prompt_id": pid, "kind": kind, "paradigm": paradigm, "node": None,
-                      "stage": "已提交", "status": "running", "started": time.time(),
-                      "error": None, "last": None, "timeline": [], "guard": guard})
-    return pid
-
-
-def submit(kind, wf, seed):
-    return submit_api(kind, ui_to_api(wf, object_info()))
-
-
 def probe_duration(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                         "-of", "default=nw=1:nk=1", path],
@@ -590,72 +931,8 @@ def probe_duration(path):
     return float(r.stdout.strip())
 
 
-def _dub_mux(pid, audio, video_name):
-    try:
-        # dub() 已用 safe_resolve 校验并存入绝对路径；此处兼容历史相对名
-        src = video_name if os.path.isabs(video_name) else os.path.join(OUT_ROOT, video_name)
-        audio_abs = os.path.join(OUT_ROOT, audio.get("subfolder", ""), audio["filename"])
-        stem = os.path.splitext(os.path.basename(video_name))[0]
-        out = os.path.join(OUT_ROOT, stem + "_音效.mp4")
-        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                            "-File", MUX_PS1, "-Video", src, "-Audio", audio_abs, "-Out", out],
-                           capture_output=True, text=True, timeout=600)
-        ok = r.returncode == 0 and os.path.isfile(out)
-        with _lock:
-            STATE.update({"status": "done" if ok else "error",
-                          "stage": "配音完成" if ok else "混流失败",
-                          "error": None if ok else (r.stderr or "")[-300:],
-                          "muxing": False,
-                          "last": {"filename": os.path.basename(out), "type": "output"} if ok else None})
-    except Exception as e:
-        with _lock:
-            STATE.update({"status": "error", "stage": "混流异常", "error": str(e)[:300], "muxing": False})
-
-
-def finish(pid, ok, error=None):
-    with _lock:
-        if STATE.get("prompt_id") != pid or STATE.get("status") != "running":
-            return
-        if STATE.get("muxing"):
-            return
-        kind = PROMPTS.get(pid) or STATE.get("kind")
-    last = None
-    audio = None
-    for attempt in range(4):
-        try:
-            h = http_json("/history/" + pid).get(pid, {})
-            outs = h.get("outputs", {})
-            if ok:
-                for _nid, out in outs.items():
-                    for key in ("images", "gifs"):
-                        for item in out.get(key, []):
-                            last = item
-                    for item in out.get("audio", []):
-                        audio = item
-        except Exception:
-            pass
-        if not (ok and kind == "dub" and audio is None):
-            break
-        time.sleep(1.0)
-    job = DUB.pop(pid, None) if kind == "dub" else None
-    if ok and job and audio:
-        with _lock:
-            STATE.update({"stage": "混流中", "status": "running", "muxing": True})
-            PROMPTS.pop(pid, None)
-        threading.Thread(target=_dub_mux, args=(pid, audio, job["video"]), daemon=True).start()
-        return
-    with _lock:
-        STATE.update({"status": "done" if ok else "error", "stage": "完成" if ok else "失败",
-                      "error": error, "last": last})
-        PROMPTS.pop(pid, None)
-
-
 def monitor():
-    """常驻线程：监听 ComfyUI WebSocket，把节点事件翻译成阶段状态
-
-    注意：ComfyUI 的 executing 事件只推给提交该任务的 client_id，
-    因此这里必须与 submit() 使用同一个 CLIENT_ID。另加 /history 轮询兜底。
-    """
+    """常驻线程：复用原 WS + /history 轮询，但按 prompt_id 路由到对应任务。"""
     last_poll = 0.0
     while True:
         ws = None
@@ -667,54 +944,14 @@ def monitor():
                 except socket.timeout:
                     if time.time() - last_poll > 2:
                         last_poll = time.time()
-                        with _lock:
-                            pid = STATE.get("prompt_id")
-                            st = STATE.get("status")
-                            started = STATE.get("started")
-                        if pid and st == "running" and started and time.time() - started > 3:
-                            try:
-                                if pid in http_json("/history/" + pid, timeout=15):
-                                    finish(pid, True)
-                            except Exception:
-                                pass
+                        poll_active_tasks()
                     continue
                 if not raw:
                     continue
                 try:
-                    msg = json.loads(raw)
+                    process_event(json.loads(raw))
                 except Exception:
                     continue
-                typ = msg.get("type")
-                data = msg.get("data", {})
-                pid = data.get("prompt_id")
-                if typ == "executing":
-                    node = data.get("node")
-                    if node is None:
-                        with _lock:
-                            cur = STATE.get("prompt_id")
-                        if cur == pid:
-                            finish(pid, True)
-                        continue
-                    with _lock:
-                        kind = PROMPTS.get(pid, STATE.get("kind"))
-                        table = stage_table(kind, STATE.get("paradigm"))
-                        stage = table.get(str(node))
-                        if stage:
-                            STATE.update({"node": str(node), "stage": stage})
-                        tl = STATE.get("timeline")
-                        if isinstance(tl, list) and STATE.get("started"):
-                            tl.append({"node": str(node),
-                                       "t": round(time.time() - STATE["started"], 2)})
-                elif typ == "execution_success":
-                    with _lock:
-                        cur = STATE.get("prompt_id")
-                    if cur == pid:
-                        finish(pid, True)
-                elif typ == "execution_error":
-                    with _lock:
-                        cur = STATE.get("prompt_id")
-                    if cur == pid:
-                        finish(pid, False, data.get("exception_message", "执行错误"))
         except Exception:
             time.sleep(2)
         finally:
@@ -729,13 +966,16 @@ def monitor():
 @app.on_event("startup")
 def _startup():
     global STORE
-    # B1：先建立持久化真相源并重建索引；失败即 fail-closed，不退化纯内存运行
+    # 先建立真相源并重建索引；失败即 fail-closed，不退化纯内存运行
     try:
         STORE = TaskStore()
         STORE.init_schema()
         STORE.rebuild_indexes()
     except Exception as e:
         raise RuntimeError(f"TaskStore 初始化失败，禁止退化运行: {e}") from e
+    # 先对账恢复，再启动 Worker 与 monitor
+    recover_tasks()
+    threading.Thread(target=worker_loop, daemon=True).start()
     threading.Thread(target=monitor, daemon=True).start()
 
 
@@ -814,6 +1054,27 @@ def status():
     return s
 
 
+@app.get("/api/tasks")
+def list_tasks_api(limit: int = 50, status: str | None = None):
+    if STORE is None:
+        raise HTTPException(503, "任务存储未就绪")
+    items = STORE.list_tasks(limit=max(1, min(200, limit)), status=status)
+    return {"items": [asdict(t) for t in items], "total": len(items)}
+
+
+@app.get("/api/tasks/{task_id}")
+def get_task_api(task_id: str):
+    t = STORE.get(task_id) if STORE is not None else None
+    if t is None:
+        raise HTTPException(404, "任务不存在")
+    return asdict(t)
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+def cancel_task_api(task_id: str):
+    return cancel_task(task_id)
+
+
 class KeyframeReq(BaseModel):
     prompt: str = DEFAULT_POS
     negative: str = DEFAULT_NEG
@@ -849,7 +1110,9 @@ def gen_keyframe(req: KeyframeReq):
             wv = n["widgets_values"]
             if len(wv) > 3:
                 wv[3] = seed
-    return {"prompt_id": submit("keyframe", wf, seed), "seed": seed}
+    api = ui_to_api(wf, object_info())
+    return enqueue_task("keyframe", None, api, req.model_dump(),
+                        workflow_id="WF_A", seed=seed)
 
 
 ALIGN_LINE = ("For the target video, at 0.00 seconds into the target video, "
@@ -960,7 +1223,10 @@ def gen_video(req: VideoReq):
             return {"dry": True, "paradigm": p, "nodes": len(api),
                     "ref": api["8"], "drive": drv, "crop": [cx, cy],
                     "size": [req.width, req.height, req.length]}
-        return {"prompt_id": submit_api("video", api, p), "seed": seed, "paradigm": p}
+        params = dict(req.model_dump())
+        params.update(driver_name=req.driver_name, driving_video=drv, crop=[cx, cy])
+        return enqueue_task("video", p, api, params,
+                            workflow_id="animate_wan2", seed=seed)
     if p == "h3":
         if not req.image_rel:
             raise HTTPException(400, "H3 原声需要一张首帧")
@@ -981,8 +1247,10 @@ def gen_video(req: VideoReq):
         if req.dry:
             return {"dry": True, "paradigm": p, "nodes": len(api),
                     "size": [req.width, req.height, L], "ref": api["200"]}
-        return {"prompt_id": submit_api("video", api, p), "seed": seed,
-                "paradigm": p, "length": L}
+        params = dict(req.model_dump())
+        params["length"] = L
+        return enqueue_task("video", p, api, params,
+                            workflow_id="h3_i2v_audio", seed=seed)
     if p in ("t2v", "ref2v"):
         tpl = os.path.join(TPL_DIR, "t2v_wan22.json" if p == "t2v" else "ref2v_h3.json")
         api = json.load(open(tpl, encoding="utf-8"))
@@ -1002,7 +1270,9 @@ def gen_video(req: VideoReq):
             api["10"]["inputs"]["noise_seed"] = seed
         if req.dry:
             return {"dry": True, "paradigm": p, "nodes": len(api)}
-        return {"prompt_id": submit_api("video", api, p), "seed": seed, "paradigm": p}
+        return enqueue_task("video", p, api, req.model_dump(),
+                            workflow_id=("t2v_wan22" if p == "t2v" else "ref2v_h3"),
+                            seed=seed)
 
     # i2v / flf 共用 B 工作流
     if not req.image_rel:
@@ -1041,8 +1311,10 @@ def gen_video(req: VideoReq):
     if req.dry:
         return {"dry": True, "paradigm": p, "mode": mode, "unet": [hi, lo],
                 "node13": api["13"], "node20": api.get("20")}
-    return {"prompt_id": submit_api("video", api, p), "seed": seed,
-            "paradigm": p, "mode": mode, "model": req.model, "unet": [hi, lo]}
+    params = dict(req.model_dump())
+    params.update(mode=mode, model=req.model, unet=[hi, lo])
+    return enqueue_task("video", p, api, params,
+                        workflow_id="WF_B", seed=seed)
 
 
 class RevealReq(BaseModel):
@@ -1080,13 +1352,14 @@ def dub(req: DubReq):
     api = json.load(open(TPL_DUB, encoding="utf-8"))
     api["1"]["inputs"]["video"] = tmp
     api["1"]["inputs"]["force_rate"] = 25.0
-    api["4"]["inputs"].update(duration=round(dur, 3), steps=req.steps, cfg=req.cfg,
-                              seed=req.seed if req.seed is not None else random.randint(1, 2**31 - 1),
-                              prompt=req.prompt)
+    seed = req.seed if req.seed is not None else random.randint(1, 2**31 - 1)
+    d = round(dur, 3)
+    api["4"]["inputs"].update(duration=d, steps=req.steps, cfg=req.cfg,
+                              seed=seed, prompt=req.prompt)
     api["5"]["inputs"]["filename_prefix"] = "mmaudio/" + src.stem
-    pid = submit_api("dub", api)
-    DUB[pid] = {"video": str(src)}
-    return {"prompt_id": pid, "duration": round(dur, 3), "video": req.video}
+    return enqueue_task("dub", "dub", api, req.model_dump(),
+                        workflow_id="mmaudio_v2a_api", seed=seed,
+                        dub={"video": str(src), "duration": d})
 
 
 _DRV = {"ts": 0.0, "items": []}
