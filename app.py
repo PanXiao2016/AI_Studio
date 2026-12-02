@@ -13,12 +13,15 @@ import random
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import uvicorn
@@ -46,6 +49,15 @@ MUX_PS1 = os.path.join(TPL_DIR, "mmaudio_mux.ps1")
 DRIVER_DIRS = [r"D:\Downloads\HYC", r"D:\AI创作\workflows\自制HYC"]
 VIDEO_EXTS = (".mp4", ".webm", ".mov")
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# ---- P1-2 / B1 数据层常量 ----
+DB_PATH = os.path.join(HERE, "data", "studio.db")
+SCHEMA_VERSION = 1
+TERMINAL_STATES = frozenset(("succeeded", "failed", "canceled", "orphaned"))
+LEGACY_ORPHAN_ERROR = ("执行结果无法确认，并非已确认失败；"
+                       "请查询 /api/tasks/{task_id} 获取真实状态。")
+LEGACY_UNREACHABLE_ERROR = ("ComfyUI 当前不可达，执行结果尚无法确认；"
+                            "恢复连接后查询任务详情 /api/tasks/{task_id}。")
 
 DEFAULT_POS = ("masterpiece, best quality, absurdres, 2.5d style, semi-realistic anime, "
                "1girl, solo, upper body, looking at viewer, detailed eyes, soft lighting, "
@@ -101,6 +113,292 @@ STATE = {"prompt_id": None, "kind": None, "node": None, "stage": "空闲",
 PROMPTS = {}
 DUB = {}
 _OI = {"data": None, "ts": 0}
+
+# ---- P1-2 / B1：运行时任务索引（非真相源）----
+TASKS = {}        # task_id -> TaskRecord，仅活动 / 待对账任务
+PID_INDEX = {}    # prompt_id -> task_id
+STORE = None      # TaskStore 实例，由 _startup 初始化
+
+
+@dataclass
+class TaskRecord:
+    """单个生成任务的元数据。task_id 与 ComfyUI prompt_id 严格分离。"""
+    task_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    prompt_id: str | None = None
+    kind: str = "video"                 # keyframe | video | dub
+    paradigm: str | None = None
+    workflow_id: str = ""
+    workflow_sha: str = ""
+    params_json: str = "{}"
+    seed: int | None = None
+    guard_json: str | None = None
+    status: str = "queued"
+    stage: str = "排队中"
+    node: str | None = None
+    timeline_json: str = "[]"
+    created_at: float = field(default_factory=time.time)
+    submitted_at: float | None = None
+    started_at: float | None = None
+    finished_at: float | None = None
+    outputs_json: str = "[]"
+    error: str | None = None
+    cancel_requested: int = 0
+    mux_state: str | None = None
+    mux_output: str | None = None
+
+    _COLS = ("task_id", "prompt_id", "kind", "paradigm", "workflow_id", "workflow_sha",
+             "params_json", "seed", "guard_json", "status", "stage", "node",
+             "timeline_json", "created_at", "submitted_at", "started_at", "finished_at",
+             "outputs_json", "error", "cancel_requested", "mux_state", "mux_output")
+
+    def to_row(self):
+        return tuple(getattr(self, c) for c in self._COLS)
+
+    @classmethod
+    def from_row(cls, row):
+        if row is None:
+            return None
+        return cls(**{c: row[c] for c in cls._COLS})
+
+
+class TaskStore:
+    """SQLite 持久化真相源。写入必须先提交 DB，再更新内存索引。"""
+
+    def __init__(self, path=DB_PATH):
+        self.path = path
+        self._wlock = threading.RLock()
+        self._conn = None
+
+    def connect(self):
+        if self._conn is not None:
+            return self._conn
+        parent = os.path.dirname(self.path)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        self._conn = conn
+        return conn
+
+    def init_schema(self):
+        """幂等初始化；已有不兼容库一律拒绝，不静默覆盖。"""
+        conn = self.connect()
+        with self._wlock:
+            try:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+                if cols and cols != set(TaskRecord._COLS):
+                    raise RuntimeError("已有 tasks 表结构不兼容，拒绝覆盖")
+                conn.executescript("""
+                    CREATE TABLE IF NOT EXISTS tasks (
+                        task_id TEXT PRIMARY KEY,
+                        prompt_id TEXT UNIQUE,
+                        kind TEXT NOT NULL,
+                        paradigm TEXT,
+                        workflow_id TEXT NOT NULL,
+                        workflow_sha TEXT,
+                        params_json TEXT NOT NULL,
+                        seed INTEGER,
+                        guard_json TEXT,
+                        status TEXT NOT NULL,
+                        stage TEXT NOT NULL DEFAULT '',
+                        node TEXT,
+                        timeline_json TEXT NOT NULL DEFAULT '[]',
+                        created_at REAL NOT NULL,
+                        submitted_at REAL,
+                        started_at REAL,
+                        finished_at REAL,
+                        outputs_json TEXT NOT NULL DEFAULT '[]',
+                        error TEXT,
+                        cancel_requested INTEGER NOT NULL DEFAULT 0,
+                        mux_state TEXT,
+                        mux_output TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_tasks_status  ON tasks(status);
+                    CREATE INDEX IF NOT EXISTS idx_tasks_prompt  ON tasks(prompt_id);
+                    CREATE TABLE IF NOT EXISTS meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                """)
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if row is None:
+                    conn.execute("INSERT INTO meta(key,value) VALUES('schema_version',?)",
+                                 (str(SCHEMA_VERSION),))
+                elif int(row[0]) != SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"数据库 schema_version={row[0]} 与当前 {SCHEMA_VERSION} 不兼容")
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        return self
+
+    def insert(self, task):
+        conn = self.connect()
+        with self._wlock:
+            try:
+                conn.execute("INSERT INTO tasks (" + ",".join(TaskRecord._COLS) +
+                             ") VALUES (" + ",".join("?" for _ in TaskRecord._COLS) + ")",
+                             task.to_row())
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        TASKS[task.task_id] = task
+        return task
+
+    def get(self, task_id):
+        if task_id in TASKS:
+            return TASKS[task_id]
+        row = self.connect().execute(
+            "SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        return TaskRecord.from_row(row)
+
+    def update(self, task):
+        conn = self.connect()
+        cols = [c for c in TaskRecord._COLS if c != "task_id"]
+        with self._wlock:
+            try:
+                conn.execute("UPDATE tasks SET " + ",".join(f"{c}=?" for c in cols) +
+                             " WHERE task_id=?",
+                             tuple(getattr(task, c) for c in cols) + (task.task_id,))
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        TASKS[task.task_id] = task
+        return task
+
+    def bind_prompt(self, task_id, prompt_id, guard=None):
+        """绑定 ComfyUI prompt_id；UNIQUE 冲突即失败，不覆盖已有绑定。"""
+        conn = self.connect()
+        at = time.time()
+        gj = json.dumps(guard, ensure_ascii=False) if guard is not None else None
+        with self._wlock:
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET prompt_id=?, submitted_at=?, guard_json=?, "
+                    "status='submitted' WHERE task_id=? AND prompt_id IS NULL",
+                    (prompt_id, at, gj, task_id))
+                if cur.rowcount != 1:
+                    raise RuntimeError("prompt_id 绑定失败（任务不存在或已绑定）")
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        task = TASKS.get(task_id)
+        if task is not None:
+            task.prompt_id = prompt_id
+            task.submitted_at = at
+            task.guard_json = gj
+            task.status = "submitted"
+        PID_INDEX[prompt_id] = task_id
+        return task
+
+    def list_tasks(self, limit=50, status=None):
+        sql = "SELECT * FROM tasks"
+        args = []
+        if status:
+            sql += " WHERE status=?"
+            args.append(status)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        args.append(limit)
+        return [TaskRecord.from_row(r) for r in self.connect().execute(sql, args)]
+
+    def rebuild_indexes(self):
+        """仅加载活动 / 待对账任务，终态历史按需从 SQLite 读取。"""
+        TASKS.clear()
+        PID_INDEX.clear()
+        ph = ",".join("?" for _ in TERMINAL_STATES)
+        rows = self.connect().execute(
+            f"SELECT * FROM tasks WHERE status NOT IN ({ph}) ORDER BY created_at",
+            tuple(TERMINAL_STATES)).fetchall()
+        for r in rows:
+            t = TaskRecord.from_row(r)
+            TASKS[t.task_id] = t
+            if t.prompt_id:
+                PID_INDEX[t.prompt_id] = t.task_id
+        return len(TASKS)
+
+    def close(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+
+def legacy_view(task, now=None):
+    """把 TaskRecord 投影成旧前端兼容视图（纯函数，不修改入参，不写 DB）。
+
+    兼容映射不是真相：orphaned / unknown_unreachable 借用 error 状态码仅用于
+    解除前端按钮锁；真实状态仍由 TaskRecord / SQLite / /api/tasks 提供。
+    """
+    t_now = time.time() if now is None else now
+    try:
+        outs = json.loads(task.outputs_json) if task.outputs_json else []
+    except Exception:
+        outs = []
+    try:
+        tl = json.loads(task.timeline_json) if task.timeline_json else []
+    except Exception:
+        tl = []
+    try:
+        guard = json.loads(task.guard_json) if task.guard_json else None
+    except Exception:
+        guard = None
+
+    out = {
+        "task_id": task.task_id,
+        "prompt_id": task.prompt_id,
+        "kind": task.kind,
+        "paradigm": task.paradigm,
+        "node": task.node,
+        "guard": guard,
+        "timeline": tl,
+        "last": outs[0] if outs else None,
+        "started": task.started_at,
+        "elapsed": round(t_now - task.started_at, 1)
+                   if task.started_at and t_now > task.started_at else None,
+    }
+
+    s = task.status
+    if s in ("queued", "submitting", "submitted", "running", "muxing"):
+        out.update(status="running", stage=task.stage or "排队中", error=None)
+    elif s == "succeeded":
+        out.update(status="done", stage="完成", error=None)
+    elif s == "failed":
+        out.update(status="error", stage="失败", error=task.error)
+    elif s == "canceled":
+        out.update(status="error", stage="已取消", error=task.error)
+    elif s == "orphaned":
+        # 仅兼容投影借 error 解锁；内部状态与 DB 仍是 orphaned
+        out.update(status="error", stage="结果待确认",
+                   error=LEGACY_ORPHAN_ERROR.format(task_id=task.task_id))
+    elif s == "unknown_unreachable":
+        # 不转 orphaned，也不宣称失败
+        out.update(status="error", stage="后端不可达，状态未知",
+                   error=LEGACY_UNREACHABLE_ERROR.format(task_id=task.task_id))
+    else:
+        out.update(status="idle", stage=s, error=task.error)
+    return out
 
 
 def http_json(path, payload=None, timeout=120):
@@ -430,6 +728,14 @@ def monitor():
 
 @app.on_event("startup")
 def _startup():
+    global STORE
+    # B1：先建立持久化真相源并重建索引；失败即 fail-closed，不退化纯内存运行
+    try:
+        STORE = TaskStore()
+        STORE.init_schema()
+        STORE.rebuild_indexes()
+    except Exception as e:
+        raise RuntimeError(f"TaskStore 初始化失败，禁止退化运行: {e}") from e
     threading.Thread(target=monitor, daemon=True).start()
 
 
