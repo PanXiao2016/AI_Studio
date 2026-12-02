@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -18,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -42,6 +44,7 @@ TPL_H3 = os.path.join(TPL_DIR, "h3_i2v_audio.json")
 TPL_DUB = os.path.join(TPL_DIR, "mmaudio_v2a_api.json")
 MUX_PS1 = os.path.join(TPL_DIR, "mmaudio_mux.ps1")
 DRIVER_DIRS = [r"D:\Downloads\HYC", r"D:\AI创作\workflows\自制HYC"]
+VIDEO_EXTS = (".mp4", ".webm", ".mov")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_POS = ("masterpiece, best quality, absurdres, 2.5d style, semi-realistic anime, "
@@ -118,6 +121,74 @@ def http_json(path, payload=None, timeout=120):
         except Exception:
             detail = body
         raise HTTPException(400, json.dumps(detail, ensure_ascii=False)[:1200])
+
+
+def safe_resolve(root, rel, *, exts=None, allow_root=False, allow_dir=False):
+    """把用户提供的相对标识解析为 root 内部的安全路径。
+
+    安全语义（任一不满足即拒绝，不做"尽力而为"的降级）：
+      1. 拒绝空字节、绝对路径、盘符相对路径（如 C:foo）
+      2. 拒绝任何 `..` 分量（即使归一化后仍落在 root 内也不接受）
+      3. 解引用符号链接后，目标必须仍在 root 之内
+         —— 用 Path.is_relative_to 做路径包含判断，不用字符串前缀
+      4. 目标必须存在；必须是普通文件（除非显式 allow_dir）
+
+    参数：
+      root        受信根目录（如 OUT_ROOT / 某个驱动素材目录）
+      rel         用户传入的相对标识
+      exts        允许的扩展名元组；None 表示不限制
+      allow_root  rel 为空串时是否允许返回 root 本身（供"打开输出目录"使用）
+      allow_dir   是否允许目标是目录
+
+    返回：pathlib.Path（已 resolve 的绝对路径）
+    """
+    if rel is None:
+        raise HTTPException(400, "缺少路径参数")
+
+    rel = str(rel).strip()
+    if "\x00" in rel:
+        raise HTTPException(400, "非法路径")
+
+    root_p = Path(root).resolve()
+
+    if rel == "":
+        if allow_root:
+            return root_p
+        raise HTTPException(400, "非法路径")
+
+    # 绝对路径（含 \Windows、//server/share）与盘符相对路径（C:foo）一律拒绝
+    if os.path.isabs(rel) or os.path.splitdrive(rel)[0]:
+        raise HTTPException(400, "只接受相对路径")
+
+    # 任何 `..` 分量一律拒绝
+    if any(part == ".." for part in re.split(r"[\\/]+", rel)):
+        raise HTTPException(400, "路径不允许包含上级引用")
+
+    try:
+        target = (root_p / rel).resolve()
+    except (OSError, RuntimeError):
+        # 符号链接循环、路径过长、非法字符等
+        raise HTTPException(400, "路径无法解析")
+
+    # 关键：路径包含关系判断（resolve 已解引用符号链接）
+    if not target.is_relative_to(root_p):
+        raise HTTPException(400, "路径越界")
+
+    if not target.exists():
+        raise HTTPException(404, "文件不存在")
+
+    if target.is_dir():
+        if allow_dir:
+            return target
+        raise HTTPException(400, "目标不是文件")
+
+    if not target.is_file():
+        raise HTTPException(400, "目标不是普通文件")
+
+    if exts is not None and target.suffix.lower() not in exts:
+        raise HTTPException(400, "文件类型不允许")
+
+    return target
 
 
 def object_info(force=False):
@@ -218,7 +289,8 @@ def probe_duration(path):
 
 def _dub_mux(pid, audio, video_name):
     try:
-        src = os.path.join(OUT_ROOT, video_name)
+        # dub() 已用 safe_resolve 校验并存入绝对路径；此处兼容历史相对名
+        src = video_name if os.path.isabs(video_name) else os.path.join(OUT_ROOT, video_name)
         audio_abs = os.path.join(OUT_ROOT, audio.get("subfolder", ""), audio["filename"])
         stem = os.path.splitext(os.path.basename(video_name))[0]
         out = os.path.join(OUT_ROOT, stem + "_音效.mp4")
@@ -668,11 +740,13 @@ class RevealReq(BaseModel):
 
 @app.post("/api/reveal")
 def reveal(req: RevealReq):
-    p = os.path.abspath(os.path.join(OUT_ROOT, req.name))
-    if not p.startswith(os.path.abspath(OUT_ROOT)):
-        raise HTTPException(400, "非法路径")
-    folder = p if os.path.isdir(p) else os.path.dirname(p)
-    subprocess.Popen(["explorer", "/select,", p] if os.path.isfile(p) else ["explorer", folder])
+    # allow_root: 支持"打开输出目录"（name 为空串）
+    # allow_dir : 允许直接定位子目录
+    p = safe_resolve(OUT_ROOT, req.name, allow_root=True, allow_dir=True)
+    if p.is_dir():
+        subprocess.Popen(["explorer", str(p)])
+    else:
+        subprocess.Popen(["explorer", "/select,", str(p)])
     return {"ok": True}
 
 
@@ -686,21 +760,21 @@ class DubReq(BaseModel):
 
 @app.post("/api/dub")
 def dub(req: DubReq):
-    src = os.path.join(OUT_ROOT, req.video)
-    if not os.path.isfile(src):
-        raise HTTPException(404, "视频不存在")
-    dur = probe_duration(src)
-    tmp = "_dub_" + os.path.basename(req.video)
-    shutil.copy2(src, os.path.join(INPUT_ROOT, tmp))
+    # 路径边界：只接受 OUT_ROOT 内的相对标识
+    # 越界 / 绝对路径 / 含 .. 穿越 -> 400；不存在 -> 404
+    src = safe_resolve(OUT_ROOT, req.video)
+    dur = probe_duration(str(src))
+    tmp = "_dub_" + src.name
+    shutil.copy2(str(src), os.path.join(INPUT_ROOT, tmp))
     api = json.load(open(TPL_DUB, encoding="utf-8"))
     api["1"]["inputs"]["video"] = tmp
     api["1"]["inputs"]["force_rate"] = 25.0
     api["4"]["inputs"].update(duration=round(dur, 3), steps=req.steps, cfg=req.cfg,
                               seed=req.seed if req.seed is not None else random.randint(1, 2**31 - 1),
                               prompt=req.prompt)
-    api["5"]["inputs"]["filename_prefix"] = "mmaudio/" + os.path.splitext(os.path.basename(req.video))[0]
+    api["5"]["inputs"]["filename_prefix"] = "mmaudio/" + src.stem
     pid = submit_api("dub", api)
-    DUB[pid] = {"video": req.video}
+    DUB[pid] = {"video": str(src)}
     return {"prompt_id": pid, "duration": round(dur, 3), "video": req.video}
 
 
@@ -716,10 +790,15 @@ def probe_wh(path):
 
 
 def find_driver(name):
+    # 与 /api/dub 同类边界：驱动名同样会触发 copy2 进 INPUT_ROOT
+    # 非法名一律视为"不存在"，不泄露路径细节
     for d in DRIVER_DIRS:
-        p = os.path.join(d, name)
-        if os.path.isfile(p):
-            return p
+        if not os.path.isdir(d):
+            continue
+        try:
+            return str(safe_resolve(d, name, exts=VIDEO_EXTS))
+        except HTTPException:
+            continue
     return None
 
 
