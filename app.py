@@ -145,7 +145,8 @@ def safe_resolve(root, rel, *, exts=None, allow_root=False, allow_dir=False):
     if rel is None:
         raise HTTPException(400, "缺少路径参数")
 
-    rel = str(rel).strip()
+    # 保留原始字符串：不静默 strip，避免"校验的串"与"实际打开的串"不一致
+    rel = str(rel)
     if "\x00" in rel:
         raise HTTPException(400, "非法路径")
 
@@ -155,6 +156,10 @@ def safe_resolve(root, rel, *, exts=None, allow_root=False, allow_dir=False):
         if allow_root:
             return root_p
         raise HTTPException(400, "非法路径")
+
+    # 首尾空白一律拒绝，不做自动修剪后继续访问
+    if rel != rel.strip():
+        raise HTTPException(400, "路径首尾不允许包含空白")
 
     # 绝对路径（含 \Windows、//server/share）与盘符相对路径（C:foo）一律拒绝
     if os.path.isabs(rel) or os.path.splitdrive(rel)[0]:
