@@ -23,6 +23,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field, replace
+from fractions import Fraction
 from pathlib import Path
 
 import uvicorn
@@ -1767,6 +1768,189 @@ def dub(req: DubReq):
 
 
 _DRV = {"ts": 0.0, "items": []}
+
+
+# ---- B3-3：成片画廊 60 秒循环合成（纯 CPU，独立于 B2 队列）----
+LOOP60_TARGET = 60.0
+LOOP60_MIN = 58.0
+LOOP60_MAX = 62.0
+_LOOP60_LOCK = threading.Lock()
+_LOOP60_ACTIVE = {}          # 源文件名 -> 开始时间戳，防同一视频并发合成
+
+
+class Loop60Req(BaseModel):
+    filename: str
+
+
+def probe_video_detail(path):
+    """读取循环合成所需的全部参数。
+
+    返回 dict：width/height/fps(Fraction)/frames(实际解码帧数)/duration/audio(None 或 dict)。
+    帧数用 -count_frames 实测，不靠时长×帧率推算。
+    """
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+         "-show_entries",
+         "stream=width,height,r_frame_rate,avg_frame_rate,nb_read_frames,duration",
+         "-of", "json", path],
+        capture_output=True, text=True, timeout=180)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "").strip().splitlines()[-1:] or "ffprobe 失败")
+    try:
+        st = json.loads(r.stdout)["streams"][0]
+    except Exception:
+        raise RuntimeError("ffprobe 输出无法解析")
+    try:
+        w = int(st["width"])
+        h = int(st["height"])
+        frames = int(st["nb_read_frames"])
+    except Exception:
+        raise RuntimeError("无法读取宽高或实际帧数")
+    fps = None
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        v = st.get(key) or ""
+        try:
+            f = Fraction(v)          # 正确处理 30000/1001 这类分数帧率
+        except Exception:
+            continue
+        if f > 0:
+            fps = f
+            break
+    if fps is None:
+        raise RuntimeError("无法读取帧率")
+    try:
+        dur = float(st.get("duration") or 0)
+    except Exception:
+        dur = 0.0
+
+    a = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_name,sample_rate,channels,duration",
+         "-of", "json", path],
+        capture_output=True, text=True, timeout=120)
+    audio = None
+    if a.returncode == 0:
+        try:
+            ast = json.loads(a.stdout).get("streams") or []
+        except Exception:
+            ast = []
+        if ast:
+            s = ast[0]
+            try:
+                audio = {"codec": s.get("codec_name"),
+                         "sample_rate": int(s.get("sample_rate") or 0),
+                         "channels": int(s.get("channels") or 0),
+                         "duration": float(s.get("duration") or 0)}
+            except Exception:
+                audio = {"codec": s.get("codec_name"), "sample_rate": 0,
+                         "channels": 0, "duration": 0.0}
+            if audio["sample_rate"] <= 0:
+                audio = None
+    return {"width": w, "height": h, "fps": fps, "frames": frames,
+            "duration": dur, "audio": audio}
+
+
+@app.post("/api/gallery/loop60")
+def gallery_loop60(req: Loop60Req):
+    """把画廊里的成片合成为 60 秒无缝循环片（CPU 编码，不进 B2 队列、不占 GPU）。
+
+    循环语义：单次循环取源片前 N-1 帧（丢掉末帧冗余重叠），再整段重复 L 次；
+    音频按同一有效循环时长切片后精确重复，避免逐轮累积漂移。
+    """
+    # 路径边界：只接受 OUT_ROOT 内的相对文件名；越界/绝对路径/.. -> 400，不存在 -> 404
+    src = safe_resolve(OUT_ROOT, req.filename, exts=(".mp4",))
+    dst = src.with_name(src.stem + "_60s_loop.mp4")
+    if dst.exists():
+        raise HTTPException(409, "目标文件已存在，不覆盖: " + dst.name)
+
+    with _LOOP60_LOCK:
+        if src.name in _LOOP60_ACTIVE:
+            raise HTTPException(409, "该视频正在合成中: " + src.name)
+        _LOOP60_ACTIVE[src.name] = time.time()
+
+    tmp = str(dst) + ".part"
+    try:
+        try:
+            info = probe_video_detail(str(src))
+        except Exception as e:
+            raise HTTPException(400, "无法读取视频参数: " + str(e))
+
+        w, h = info["width"], info["height"]
+        fps, n_frames, audio = info["fps"], info["frames"], info["audio"]
+        if n_frames < 2:
+            raise HTTPException(400, f"帧数不足（{n_frames}），无法循环")
+
+        valid = n_frames - 1                     # 每轮有效帧数
+        per_loop = valid / float(fps)            # 每轮有效时长
+        loops = max(1, int(round(LOOP60_TARGET / per_loop)))
+        total = loops * per_loop
+        if total < LOOP60_MIN:
+            loops += 1
+            total = loops * per_loop
+        elif total > LOOP60_MAX and loops > 1:
+            loops -= 1
+            total = loops * per_loop
+        if not (LOOP60_MIN <= total <= LOOP60_MAX):
+            raise HTTPException(400, f"单次循环 {per_loop:.3f}s 无法凑到 58–62 秒")
+
+        fps_str = f"{fps.numerator}/{fps.denominator}"
+        vf = (f"[0:v]select=not(eq(mod(n\\,{n_frames})\\,{valid})),"
+              f"setpts=N/({fps.numerator}/{fps.denominator}*TB)[v]")
+        af = ""
+        if audio:
+            sr = audio["sample_rate"]
+            samples = int(round(per_loop * sr))
+            af = (f"[1:a]atrim=0:{per_loop:.6f},apad=whole_dur={per_loop:.6f},"
+                  f"asetpts=N/SR/TB,aloop=loop={loops - 1}:size={samples}[a]")
+
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y",
+               "-stream_loop", str(loops - 1), "-i", str(src)]
+        if audio:
+            cmd += ["-i", str(src)]
+        cmd += ["-filter_complex", vf + (";" + af if audio else ""), "-map", "[v]"]
+        if audio:
+            cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-r", fps_str, "-movflags", "+faststart", "-f", "mp4", tmp]
+
+        t0 = time.time()
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "合成超时（>1800 秒）")
+        if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            tail = (r.stderr or "").strip().splitlines()[-3:]
+            raise HTTPException(500, "FFmpeg 合成失败: " + (" | ".join(tail) or "无输出"))
+        elapsed = time.time() - t0
+
+        # 落盘前复核：时长、分辨率、音轨，通过才原子替换为正式文件名
+        try:
+            out = probe_video_detail(tmp)
+        except Exception as e:
+            raise HTTPException(500, "输出校验失败: " + str(e))
+        if not (LOOP60_MIN <= out["duration"] <= LOOP60_MAX):
+            raise HTTPException(500, f"输出时长 {out['duration']:.3f}s 不在 58–62 秒")
+        if (out["width"], out["height"]) != (w, h):
+            raise HTTPException(500, "输出分辨率与源片不一致")
+        if audio and not out["audio"]:
+            raise HTTPException(500, "源片有音轨但输出没有音轨")
+
+        os.replace(tmp, dst)
+        return {"ok": True, "source": src.name, "output": dst.name, "path": str(dst),
+                "width": out["width"], "height": out["height"], "fps": fps_str,
+                "src_frames": n_frames, "loop_frames": valid, "loops": loops,
+                "duration": round(out["duration"], 3),
+                "has_audio": bool(out["audio"]),
+                "audio_duration": round(out["audio"]["duration"], 3) if out["audio"] else None,
+                "size": os.path.getsize(dst), "elapsed": round(elapsed, 2)}
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        with _LOOP60_LOCK:
+            _LOOP60_ACTIVE.pop(src.name, None)
 
 
 def probe_wh(path):

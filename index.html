@@ -323,12 +323,15 @@ async function loadVideos(){
   g.innerHTML = items.map(it=>`
     <div class="thumb rounded-lg overflow-hidden">
       <video src="${it.url}" loop muted autoplay playsinline controls class="w-full aspect-[960/1664] object-cover bg-black"></video>
-      <div class="px-2 py-1.5 flex items-center justify-between gap-1">
-        <span class="text-[10px] text-slate-400 truncate" title="${it.name}">${it.name}</span>
-        <span class="flex gap-1 shrink-0">
-          <button onclick="dubVideo('${it.name}')" class="text-[10px] text-fuchsia-400 hover:text-fuchsia-300">配音</button>
-          <button onclick="reveal('${it.name}')" class="text-[10px] text-slate-500 hover:text-slate-300">定位</button>
-        </span>
+      <div class="px-2 py-1.5">
+        <div class="flex items-center justify-between gap-1">
+          <span class="text-[10px] text-slate-400 truncate" title="${it.name}">${it.name}</span>
+          <span class="flex gap-1 shrink-0">
+            <button onclick="dubVideo('${it.name}')" class="text-[10px] text-fuchsia-400 hover:text-fuchsia-300">配音</button>
+            <button onclick="reveal('${it.name}')" class="text-[10px] text-slate-500 hover:text-slate-300">定位</button>
+          </span>
+        </div>
+        <button onclick="loop60(this,'${it.name}')" class="mt-1 w-full py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] text-slate-300">合成 60s 循环</button>
       </div>
     </div>`).join("");
 }
@@ -440,6 +443,21 @@ function uploadVideo(){
     inp.accept="image/*";
   };
   inp.click();
+}
+
+async function loop60(btn, name){
+  if(btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "正在合成…";
+  try{
+    const r = await api("/api/gallery/loop60", {filename:name});
+    await loadVideos();
+    alert(`已生成 ${r.duration.toFixed(1)} 秒循环片：\n${r.output}`);
+  }catch(e){
+    alert("合成失败：" + e.message);
+    btn.disabled = false;
+    btn.textContent = "合成 60s 循环";
+  }
 }
 
 async function dubVideo(name){
