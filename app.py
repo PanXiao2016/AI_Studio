@@ -45,6 +45,7 @@ KEY_DIR = os.path.join(OUT_ROOT, "Keyframes")
 INPUT_ROOT = r"G:\Comfy-Desktop\ComfyUI-Shared\input"
 TPL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
 TPL_ANIMATE = os.path.join(TPL_DIR, "animate_wan2.json")
+TPL_I2I = os.path.join(TPL_DIR, "keyframe_i2i.json")
 TPL_H3 = os.path.join(TPL_DIR, "h3_i2v_audio.json")
 TPL_DUB = os.path.join(TPL_DIR, "mmaudio_v2a_api.json")
 MUX_PS1 = os.path.join(TPL_DIR, "mmaudio_mux.ps1")
@@ -1507,6 +1508,62 @@ def gen_keyframe(req: KeyframeReq):
     api = ui_to_api(wf, object_info())
     return enqueue_task("keyframe", None, api, req.model_dump(),
                         workflow_id="WF_A", seed=seed)
+
+
+I2I_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+class I2IReq(BaseModel):
+    image_rel: str                 # Keyframes/xxx.png 或 upload:xxx.png
+    prompt: str = DEFAULT_POS
+    negative: str = DEFAULT_NEG
+    lora: str = ""
+    strength: float = 0.85
+    checkpoint: str | None = None
+    seed: int | None = None
+    steps: int = 8
+    cfg: float = 5.5
+    denoise: float = 0.45
+
+
+@app.post("/api/img2img")
+def gen_img2img(req: I2IReq):
+    """SDXL 同底模 Img2Img：LoadImage → VAEEncode → KSampler(denoise) → FaceDetailer。
+
+    与 WF_A 关键帧共用 Checkpoint / LoRA / 正负提示词 / 采样器 / 后处理，
+    只把潜空间来源从 EmptyLatentImage 换成参考图编码。统一走 B2 单 Worker 队列。
+    """
+    seed = req.seed if req.seed is not None else random.randint(1, 2**31 - 1)
+    den = min(max(float(req.denoise), 0.15), 0.85)
+    # 参考图边界：只接受画廊图片或受控上传，防路径穿越
+    rel = (req.image_rel or "").strip()
+    if rel.startswith("upload:"):
+        name = rel[7:]
+        if not name or os.path.basename(name) != name:
+            raise HTTPException(400, "非法的上传图片标识")
+        if not os.path.isfile(os.path.join(INPUT_ROOT, name)):
+            raise HTTPException(404, "上传图片不存在")
+    else:
+        if not rel:
+            raise HTTPException(400, "缺少参考图片")
+        safe_resolve(OUT_ROOT, rel, exts=I2I_IMG_EXTS)   # 越界/不存在由 safe_resolve 抛错
+    api = json.load(open(TPL_I2I, encoding="utf-8"))
+    ct, inp = image_node(rel)
+    api["6"] = {"class_type": ct, "inputs": inp}
+    if req.checkpoint:
+        api["1"]["inputs"]["ckpt_name"] = req.checkpoint
+    if req.lora:
+        api["2"]["inputs"].update(lora_name=req.lora,
+                                  strength_model=req.strength,
+                                  strength_clip=req.strength)
+    api["4"]["inputs"]["text"] = req.prompt
+    api["5"]["inputs"]["text"] = req.negative
+    api["7"]["inputs"].update(seed=seed, steps=req.steps, cfg=req.cfg, denoise=den)
+    api["10"]["inputs"]["seed"] = seed
+    params = dict(req.model_dump())
+    params["denoise"] = den
+    return enqueue_task("keyframe", "i2i", api, params,
+                        workflow_id="keyframe_i2i", seed=seed)
 
 
 ALIGN_LINE = ("For the target video, at 0.00 seconds into the target video, "

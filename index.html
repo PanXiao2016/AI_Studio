@@ -90,6 +90,32 @@
 
       <button id="btnA" onclick="genKeyframes()" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium">开始抽卡</button>
 
+      <div class="mt-3 p-3 rounded-xl bg-[#0f131b] border border-[#2a3242]">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs text-slate-300 font-medium">图生图微调（Img2Img）</span>
+          <span class="text-[10px] text-slate-500">SDXL 同底模 · Workflow A</span>
+        </div>
+        <div class="flex gap-3">
+          <div class="w-20 shrink-0">
+            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="refSlot">
+              <img id="imgRef" class="w-full h-full object-cover hidden" alt="参考原图" />
+              <span id="emptyRef" class="text-[9px] text-slate-600 text-center px-1">无参考图</span>
+            </div>
+          </div>
+          <div class="flex-1 min-w-0">
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-[11px] text-slate-400">重绘幅度 denoise</span>
+              <span id="dnVal" class="text-[11px] text-indigo-300 tabular-nums">0.45</span>
+            </div>
+            <input id="denoise" type="range" min="0.15" max="0.85" step="0.05" value="0.45"
+                   class="w-full accent-indigo-500" oninput="dnVal.textContent=(+this.value).toFixed(2)" />
+            <div class="flex items-center justify-between text-[10px] text-slate-600 mt-0.5"><span>0.15 保构图</span><span>0.85 重画</span></div>
+            <button id="btnI2I" onclick="genI2I()" class="mt-2 w-full py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-xs font-medium">开始改图</button>
+          </div>
+        </div>
+        <p class="text-[10px] text-slate-600 mt-1">沿用上方 Checkpoint / LoRA / 正负提示词 / 步数 / CFG / 种子；结果写入关键帧图库，不覆盖原图。</p>
+      </div>
+
       <div class="mt-4">
         <div class="flex items-center justify-between mb-2">
           <span class="text-xs text-slate-400">关键帧图库 <span class="text-slate-600">（悬停选「起」「终」）</span></span>
@@ -225,7 +251,7 @@
 <script>
 const S = { lora:null, batch:1, paradigm:"flf",
             start:null, end:null, drive:null, driverName:null, presets:[], drivers:[],
-            lastStatus:null, busy:false };
+            ref:null, lastStatus:null, busy:false };
 const $ = id => document.getElementById(id);
 const ENGINE = { t2v:"Wan2.2 Q4 · T2V 近似", i2v:"Wan2.2 Q4 · I2V",
                  flf:"Wan2.2 Q4 · FLF", animate:"Wan-Animate-2 · 464×816/33f/6步",
@@ -309,9 +335,12 @@ async function loadKeyframes(){
   g.innerHTML = items.map(it=>`
     <div class="thumb rounded-lg overflow-hidden group relative">
       <img src="${it.url}" class="w-full aspect-[480/832] object-cover" loading="lazy" />
-      <div class="absolute inset-x-1 bottom-1 flex gap-1 opacity-0 group-hover:opacity-100 transition">
-        <button onclick="pick('start','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-indigo-600/90 hover:bg-indigo-500 text-[10px]">起</button>
-        <button onclick="pick('end','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-fuchsia-600/90 hover:bg-fuchsia-500 text-[10px]">终</button>
+      <div class="absolute inset-x-1 bottom-1 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition">
+        <div class="flex gap-1">
+          <button onclick="pick('start','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-indigo-600/90 hover:bg-indigo-500 text-[10px]">起</button>
+          <button onclick="pick('end','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-fuchsia-600/90 hover:bg-fuchsia-500 text-[10px]">终</button>
+        </div>
+        <button onclick="sendToI2I('${it.rel}','${it.url}')" class="py-1 rounded bg-slate-700/90 hover:bg-slate-600 text-[10px]">发送至改图</button>
       </div>
     </div>`).join("");
 }
@@ -517,6 +546,36 @@ function resetBtns(){
   S.busy=false;
   $("btnA").disabled=false; $("btnA").textContent="开始抽卡";
   $("btnB").disabled=false; $("btnB").textContent=BTN[S.paradigm]||"生成";
+  const b=$("btnI2I"); if(b){ b.disabled=false; b.textContent="开始改图"; }
+}
+
+/* ---- B4-1 图生图微调 ---- */
+function sendToI2I(rel, url){
+  S.ref = {rel, url};
+  $("imgRef").src = url;
+  $("imgRef").classList.remove("hidden");
+  $("emptyRef").classList.add("hidden");
+  $("denoise").value = 0.45;
+  $("dnVal").textContent = "0.45";
+  $("refSlot").classList.add("sel");
+  $("refSlot").scrollIntoView({block:"center", behavior:"smooth"});
+}
+
+async function genI2I(){
+  if(S.busy) return;
+  if(!S.ref){ alert("请先选参考原图：在「关键帧图库」悬停任意图片，点「发送至改图」"); return; }
+  const body = {
+    image_rel: S.ref.rel,
+    prompt: $("pos").value, negative: $("neg").value,
+    lora: $("lora").value, strength: +$("strength").value,
+    checkpoint: S.checkpoint||null,
+    seed: $("seedA").value ? +$("seedA").value : null,
+    steps: +$("steps").value, cfg: +$("cfg").value,
+    denoise: +$("denoise").value
+  };
+  S.busy=true; $("btnI2I").disabled=true; $("btnI2I").textContent="改图中…";
+  try{ await api("/api/img2img", body); }
+  catch(e){ alert("提交失败："+e.message); resetBtns(); }
 }
 
 function renderStatus(s){
