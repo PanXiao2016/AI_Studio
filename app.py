@@ -58,7 +58,8 @@ TERMINAL_STATES = frozenset(("succeeded", "failed", "canceled", "orphaned"))
 ACTIVE_STATES = frozenset(("queued", "submitting", "submitted", "running", "muxing",
                            "unknown_unreachable"))
 MAX_QUEUE = 16                 # 排队容量上限；满时返回 409 queue_full
-TASK_WAIT_S = 3600.0           # Worker 等待单任务终态的上限
+TASK_WAIT_S = 3600.0           # Worker 单次等待窗口；超时后对账，不释放执行权
+RECONCILE_INTERVAL_S = 10.0    # unknown_unreachable 周期对账间隔
 LEGACY_ORPHAN_ERROR = ("执行结果无法确认，并非已确认失败；"
                        "请查询 /api/tasks/{task_id} 获取真实状态。")
 LEGACY_UNREACHABLE_ERROR = ("ComfyUI 当前不可达，执行结果尚无法确认；"
@@ -124,6 +125,10 @@ STORE = None      # TaskStore 实例，由 _startup 初始化
 QUEUE = deque()   # task_id FIFO 队列
 QUEUE_CV = threading.Condition()   # 队列生产者/Worker 同步
 _TASK_CV = threading.Condition()   # 任务终态通知
+CLAIMED = set()                    # Worker 已认领（取消不可再报成功）
+_FINISH_CLAIMED = set()            # 完成认领，保证 finish_task 幂等
+_MUX_CLAIMED = set()               # 混流认领，保证 DUB 只启动一次
+_CLAIM_LOCK = threading.RLock()    # 上述集合的统一锁
 LEGACY_CURRENT_ID = None           # 旧前端当前展示任务的 task_id
 
 
@@ -472,10 +477,6 @@ def enqueue_task(kind, paradigm, api, request_params, workflow_id="", workflow_s
     """登记任务 → 持久化 queued → 入队 → 202。DB 成功后才放入队列。"""
     if STORE is None:
         raise HTTPException(503, "任务存储未就绪")
-    with QUEUE_CV:
-        if len(QUEUE) >= MAX_QUEUE:
-            raise HTTPException(409, {"reason": "queue_full", "queue_len": len(QUEUE),
-                                      "max": MAX_QUEUE})
     payload = {"request": request_params or {}, "api": api or {}}
     if dub:
         payload["dub"] = dub
@@ -483,25 +484,137 @@ def enqueue_task(kind, paradigm, api, request_params, workflow_id="", workflow_s
                       workflow_sha=workflow_sha,
                       params_json=json.dumps(payload, ensure_ascii=False),
                       seed=seed, status="queued", stage="排队中")
-    STORE.insert(task)                       # 先 DB 提交
-    with QUEUE_CV:                           # 再入内存队列
-        QUEUE.append(task.task_id)
+    # R5：容量检查 + DB 登记 + 入队在同一把锁内，消除并发窗口
+    with QUEUE_CV:
+        if len(QUEUE) >= MAX_QUEUE:
+            raise HTTPException(409, {"reason": "queue_full", "queue_len": len(QUEUE),
+                                      "max": MAX_QUEUE})
+        STORE.insert(task)                   # DB 先提交
+        try:
+            QUEUE.append(task.task_id)
+        except Exception as e:
+            # DB 已登记但入队失败：明确置 failed，不留无法调度的 queued
+            set_task_status(task.task_id, "failed",
+                            error=f"入队失败: {type(e).__name__}", finished_at=time.time())
+            raise HTTPException(500, "任务登记后入队失败")
+        position = len(QUEUE)
         QUEUE_CV.notify()
-    resp = {"task_id": task.task_id, "status": "queued", "position": len(QUEUE),
+    resp = {"task_id": task.task_id, "status": "queued", "position": position,
             "kind": kind}
     if dub and "duration" in dub:
         resp["duration"] = dub["duration"]
     return JSONResponse(status_code=202, content=resp)
 
 
+def history_outcome(hist, pid):
+    """解析 ComfyUI history 的实际状态；不确定返回 'unknown'。"""
+    entry = hist.get(pid) if isinstance(hist, dict) else None
+    if not isinstance(entry, dict):
+        return "unknown"
+    st = entry.get("status")
+    s = st.get("status_str") if isinstance(st, dict) else entry.get("status_str")
+    if s == "success":
+        return "success"
+    if s in ("error", "failed", "fail"):
+        return "error"
+    # 部分版本用 messages 里的 event 标记失败
+    if isinstance(st, dict):
+        for m in st.get("messages", []) or []:
+            if isinstance(m, (list, tuple)) and m and m[0] == "execution_error":
+                return "error"
+    return "unknown"
+
+
+def _history_error(hist, pid):
+    entry = hist.get(pid) if isinstance(hist, dict) else None
+    if not isinstance(entry, dict):
+        return "执行失败"
+    st = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+    for m in st.get("messages", []) or []:
+        if isinstance(m, (list, tuple)) and len(m) > 1 and isinstance(m[1], dict):
+            msg = m[1].get("exception_message")
+            if msg:
+                return str(msg)[:300]
+    return "执行失败"
+
+
+def finish_from_history(task_id):
+    """由 history 驱动的完成：只有明确成功/失败才转终态。"""
+    t = STORE.get(task_id)
+    if t is None or not t.prompt_id or t.status in TERMINAL_STATES or t.status == "muxing":
+        return
+    try:
+        h = http_json("/history/" + t.prompt_id, timeout=15)
+    except Exception:
+        return
+    outcome = history_outcome(h, t.prompt_id)
+    if outcome == "success":
+        finish_task(task_id, True)
+    elif outcome == "error":
+        finish_task(task_id, False, _history_error(h, t.prompt_id))
+    # unknown 保持不确定，不猜成功
+
+
+def reconcile_one(task_id):
+    """对单个等待中的任务对账；不改变未确认任务的执行权。"""
+    t = STORE.get(task_id)
+    if t is None or not t.prompt_id or t.status in TERMINAL_STATES:
+        return
+    try:
+        q = http_json("/queue", timeout=10)
+        live = {i[1] for i in q.get("queue_running", [])} \
+             | {i[1] for i in q.get("queue_pending", [])}
+    except Exception:
+        with _lock:
+            if t.status not in TERMINAL_STATES:
+                t.stage = "后端不可达，状态未知"
+                STORE.update(t)
+        return
+    if t.prompt_id in live:
+        return                              # 仍在执行，保持占用
+    finish_from_history(task_id)
+    # 若 history 也不确定，保持当前状态与执行权，不往下调度
+
+
 def wait_terminal(task_id):
-    deadline = time.time() + TASK_WAIT_S
-    while time.time() < deadline:
+    """R1：超时只触发对账，不释放 GPU 执行权；确认终态才返回。"""
+    while True:
+        deadline = time.time() + TASK_WAIT_S
+        while time.time() < deadline:
+            t = STORE.get(task_id)
+            if t is None or t.status in TERMINAL_STATES:
+                return
+            with _TASK_CV:
+                _TASK_CV.wait(timeout=1.0)
+        reconcile_one(task_id)              # 超时后对账，随后继续等待
+
+
+def dub_output_name(task):
+    """R8：同一源视频的多个配音任务使用不同产物名。"""
+    stem = os.path.splitext(os.path.basename(task_dub(task).get("video", "")))[0]
+    return f"{stem}_{task.task_id[:8]}_音效.mp4"
+
+
+def claim_finish(task_id):
+    """R3：同一任务只允许一个完成流程认领。"""
+    with _CLAIM_LOCK:
+        if task_id in _FINISH_CLAIMED:
+            return False
         t = STORE.get(task_id)
-        if t is None or t.status in TERMINAL_STATES:
-            return
-        with _TASK_CV:
-            _TASK_CV.wait(timeout=1.0)
+        if t is None or t.status in TERMINAL_STATES or t.status == "muxing":
+            return False
+        _FINISH_CLAIMED.add(task_id)
+        return True
+
+
+def start_mux(task_id, audio):
+    """R3：DUB 混流只允许启动一次。"""
+    with _CLAIM_LOCK:
+        if task_id in _MUX_CLAIMED:
+            return False
+        _MUX_CLAIMED.add(task_id)
+    threading.Thread(target=_dub_mux_task, args=(task_id, audio), daemon=True).start()
+    return True
 
 
 def _dub_mux_task(task_id, audio):
@@ -509,10 +622,8 @@ def _dub_mux_task(task_id, audio):
     task = STORE.get(task_id)
     if task is None:
         return
-    info = task_dub(task)
-    src = info.get("video", "")
-    stem = os.path.splitext(os.path.basename(src))[0]
-    out = os.path.join(OUT_ROOT, stem + "_音效.mp4")
+    src = task_dub(task).get("video", "")
+    out = os.path.join(OUT_ROOT, dub_output_name(task))
     try:
         audio_abs = os.path.join(OUT_ROOT, audio.get("subfolder", ""), audio["filename"])
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -536,14 +647,16 @@ def _dub_mux_task(task_id, audio):
     notify_terminal()
 
 
-def finish_task(task_id, ok, error=None):
-    task = STORE.get(task_id)
-    if task is None or task.status in TERMINAL_STATES or task.status == "muxing":
+def finish_task(task_id, ok=None, error=None):
+    """R3/R7：认领后完成；ok=None 时只按 history 明确状态判定。"""
+    if not claim_finish(task_id):
         return
-    outputs, audio = [], None
+    task = STORE.get(task_id)
+    outputs, audio, hist = [], None, {}
     for attempt in range(4):
         try:
-            h = http_json("/history/" + str(task.prompt_id)).get(task.prompt_id, {})
+            hist = http_json("/history/" + str(task.prompt_id))
+            h = hist.get(task.prompt_id, {}) if isinstance(hist, dict) else {}
             for _nid, o in h.get("outputs", {}).items():
                 for key in ("images", "gifs"):
                     outputs.extend(o.get(key, []))
@@ -551,18 +664,32 @@ def finish_task(task_id, ok, error=None):
                     audio = o["audio"][0]
         except Exception:
             pass
+        if ok is None:
+            outcome = history_outcome(hist, task.prompt_id)
+            if outcome == "unknown":
+                time.sleep(1.0)
+                continue
+            ok = (outcome == "success")
+            if not ok and not error:
+                error = _history_error(hist, task.prompt_id)
         if not (ok and task.kind == "dub" and audio is None):
             break
         time.sleep(1.0)
+
+    if ok is None:
+        # 结果不确定：释放认领，保留当前状态，等后续对账
+        with _CLAIM_LOCK:
+            _FINISH_CLAIMED.discard(task_id)
+        return
 
     task.outputs_json = json.dumps(outputs, ensure_ascii=False)
     if ok and task.kind == "dub" and audio:
         task.mux_state = "pending"
         task.status = "muxing"
         task.stage = "混流中"
-        STORE.update(task)
+        STORE.update(task)                  # DB 成功后才同步内存
         publish_legacy(task)
-        threading.Thread(target=_dub_mux_task, args=(task_id, audio), daemon=True).start()
+        start_mux(task_id, audio)
         return
 
     task.status = "succeeded" if ok else "failed"
@@ -590,7 +717,7 @@ def process_event(msg):
     if typ == "executing":
         node = data.get("node")
         if node is None:
-            finish_task(task_id, True)
+            finish_from_history(task_id)   # executing=null 不代表成功，按 history 判定
             return
         now = time.time()
         if not task.started_at:
@@ -622,53 +749,54 @@ def poll_active_tasks():
         return
     for t in list(TASKS.values()):
         if t.status in ("submitted", "running") and t.prompt_id:
-            try:
-                h = http_json("/history/" + t.prompt_id, timeout=15)
-                if t.prompt_id in h:
-                    finish_task(t.task_id, True)
-            except Exception:
-                pass
+            finish_from_history(t.task_id)   # 按 history 实际状态判定，不猜成功
 
 
 def _worker_once():
-    """取一个任务并推进到等待终态；返回是否取到任务。"""
+    """取一个任务并推进到等待终态；认领与取消共用同一把锁。"""
     with QUEUE_CV:
         if not QUEUE:
             return False
         task_id = QUEUE.popleft()
-    task = STORE.get(task_id) if STORE is not None else None
-    if task is None or task.status != "queued":
-        return True
-    if task.cancel_requested:
-        set_task_status(task_id, "canceled", finished_at=time.time())
-        return True
-
-    set_task_status(task_id, "submitting", stage="准备提交")
+        CLAIMED.add(task_id)                 # R4：认领后取消不可再报成功
     try:
-        guard = vram_guard()
-    except Exception as e:
-        guard = {"freed": False, "fallback": True, "reason": str(e)[:80]}
+        task = STORE.get(task_id) if STORE is not None else None
+        if task is None or task.status != "queued":
+            return True
+        if task.cancel_requested:
+            set_task_status(task_id, "canceled", finished_at=time.time())
+            return True
 
-    try:
-        res = http_json("/prompt", {"prompt": task_api(task), "client_id": CLIENT_ID})
-        pid = res["prompt_id"]
-        STORE.bind_prompt(task_id, pid, guard)   # DB 先，PID_INDEX 后
-        publish_legacy(STORE.get(task_id))
-    except HTTPException as e:
-        # 明确的 HTTP 拒绝：确定失败，不重试
-        set_task_status(task_id, "failed",
-                        error=f"提交被拒绝: {str(e.detail)[:300]}",
-                        finished_at=time.time())
-        return True
-    except Exception as e:
-        # 超时/断连：无法确认 ComfyUI 是否接受，不自动重提
-        set_task_status(task_id, "orphaned",
-                        error=f"提交结果不确定，未自动重提: {type(e).__name__}",
-                        finished_at=time.time())
-        return True
+        set_task_status(task_id, "submitting", stage="准备提交")
+        try:
+            guard = vram_guard()
+        except Exception as e:
+            guard = {"freed": False, "fallback": True, "reason": str(e)[:80]}
 
-    wait_terminal(task_id)
-    return True
+        try:
+            res = http_json("/prompt", {"prompt": task_api(task), "client_id": CLIENT_ID})
+            pid = res["prompt_id"]
+            STORE.bind_prompt(task_id, pid, guard)   # DB 先，PID_INDEX 后
+            publish_legacy(STORE.get(task_id))
+        except ComfyRejected as e:
+            # R6：明确 4xx 拒绝，确定未被接受
+            set_task_status(task_id, "failed",
+                            error=f"ComfyUI 拒绝({e.status}): {str(e.detail)[:300]}",
+                            finished_at=time.time())
+            return True
+        except Exception as e:
+            # R6：传输失败 / 5xx / 解析失败，无法确认，不自动重提
+            reason = getattr(e, "reason", f"{type(e).__name__}: {str(e)[:120]}")
+            set_task_status(task_id, "orphaned",
+                            error=f"提交结果不确定，未自动重提: {reason}",
+                            finished_at=time.time())
+            return True
+
+        wait_terminal(task_id)               # R1：确认终态才返回
+        return True
+    finally:
+        with QUEUE_CV:
+            CLAIMED.discard(task_id)
 
 
 def worker_loop():
@@ -684,30 +812,105 @@ def worker_loop():
 
 
 def cancel_task(task_id):
+    """R4：与 Worker 取任务共用 QUEUE_CV，取消认领是原子的。"""
     t = STORE.get(task_id) if STORE is not None else None
     if t is None:
         raise HTTPException(404, "任务不存在")
     if t.status in TERMINAL_STATES:
         raise HTTPException(409, {"reason": "already_terminal", "status": t.status})
-    if t.status == "queued":
-        with QUEUE_CV:
-            if task_id in QUEUE:
-                QUEUE.remove(task_id)
+    if t.status != "queued":
+        # 已认领/已提交/运行中：一律不报取消成功，也不调全局 /interrupt
+        raise HTTPException(409, {"reason": "cancel_running_unsupported",
+                                  "message": "暂不支持取消已提交或运行中的任务"})
+    with QUEUE_CV:
+        in_queue = task_id in QUEUE
+        if in_queue:
+            QUEUE.remove(task_id)
+        claimed = task_id in CLAIMED
+    if claimed:
+        # Worker 已认领，不能再报告取消成功
+        raise HTTPException(409, {"reason": "already_claimed",
+                                  "message": "任务已被 Worker 认领，无法取消"})
+    if in_queue:
         set_task_status(task_id, "canceled", finished_at=time.time())
+        notify_terminal()
         return {"task_id": task_id, "status": "canceled"}
     # 已提交/运行中：本批不调用全局 /interrupt，避免误伤其他调用者
     raise HTTPException(409, {"reason": "cancel_running_unsupported",
                               "message": "暂不支持取消已提交或运行中的任务"})
 
 
-def recover_tasks():
-    """启动对账；任何不确定都不自动重提。"""
+def _requeue_queued():
+    """R2：queued 的恢复不依赖 ComfyUI 可达性；幂等，不重复入队。"""
     if STORE is None:
         return
+    for t in STORE.list_tasks(limit=1000):
+        if t.status != "queued":
+            continue
+        payload = _task_params(t)
+        if not (payload.get("api") and t.workflow_id):
+            set_task_status(t.task_id, "failed",
+                            error="参数快照缺失，无法恢复", finished_at=time.time())
+            continue
+        with QUEUE_CV:
+            if t.task_id not in QUEUE and t.task_id not in CLAIMED:
+                QUEUE.append(t.task_id)
+    with QUEUE_CV:
+        QUEUE_CV.notify_all()
+
+
+def _live_pids():
+    q = http_json("/queue", timeout=10)
+    return {i[1] for i in q.get("queue_running", [])} \
+         | {i[1] for i in q.get("queue_pending", [])}
+
+
+def reconcile_unknown():
+    """R2：ComfyUI 恢复后，对 unknown_unreachable 重新对账。"""
+    if STORE is None:
+        return
+    pending = [t for t in STORE.list_tasks(limit=1000)
+               if t.status == "unknown_unreachable"]
+    if not pending:
+        return
     try:
-        q = http_json("/queue", timeout=10)
-        live = {item[1] for item in q.get("queue_running", [])} \
-             | {item[1] for item in q.get("queue_pending", [])}
+        live = _live_pids()
+    except Exception:
+        return                              # 仍不可达，保留真实状态
+    for t in pending:
+        if not t.prompt_id:
+            set_task_status(t.task_id, "orphaned",
+                            error="无 prompt_id，无法对账", finished_at=time.time())
+            continue
+        if t.prompt_id in live:
+            PID_INDEX[t.prompt_id] = t.task_id
+            set_task_status(t.task_id, "running", stage="连接恢复，继续追踪")
+            continue
+        finish_from_history(t.task_id)
+        after = STORE.get(t.task_id)
+        if after and after.status == "unknown_unreachable":
+            set_task_status(t.task_id, "orphaned",
+                            error="队列与历史均无明确结果，等待人工确认",
+                            finished_at=time.time())
+
+
+def reconcile_loop():
+    """周期对账：仅处理 unknown_unreachable，不自动重提任何任务。"""
+    while True:
+        try:
+            reconcile_unknown()
+        except Exception:
+            pass
+        time.sleep(RECONCILE_INTERVAL_S)
+
+
+def recover_tasks():
+    """启动对账；queued 先恢复，其余按可达性对账，不确定不自动重提。"""
+    if STORE is None:
+        return
+    _requeue_queued()                       # R2：先恢复 queued，不受可达性影响
+    try:
+        live = _live_pids()
     except Exception:
         for t in STORE.list_tasks(limit=1000):
             if t.status in ACTIVE_STATES and t.status != "queued":
@@ -717,47 +920,51 @@ def recover_tasks():
 
     for t in STORE.list_tasks(limit=1000):
         if t.status == "queued":
-            payload = _task_params(t)
-            if payload.get("api") and t.workflow_id:
-                with QUEUE_CV:
-                    QUEUE.append(t.task_id)
-            else:
-                set_task_status(t.task_id, "failed",
-                                error="参数快照缺失，无法恢复", finished_at=time.time())
-        elif t.status == "submitting":
+            continue                        # 已由 _requeue_queued 处理
+        if t.status == "submitting":
             set_task_status(t.task_id, "orphaned",
                             error="提交阶段中断，未自动重提", finished_at=time.time())
         elif t.status in ("submitted", "running", "unknown_unreachable"):
             if not t.prompt_id:
                 set_task_status(t.task_id, "orphaned",
                                 error="无 prompt_id，无法对账", finished_at=time.time())
-                continue
-            if t.prompt_id in live:
+            elif t.prompt_id in live:
                 PID_INDEX[t.prompt_id] = t.task_id
                 if t.status != "running":
                     set_task_status(t.task_id, "running", stage="恢复追踪")
-                continue
-            try:
-                h = http_json("/history/" + t.prompt_id, timeout=10)
-                if t.prompt_id in h:
-                    finish_task(t.task_id, True)
-                else:
+            else:
+                finish_from_history(t.task_id)
+                after = STORE.get(t.task_id)
+                if after and after.status in ("submitted", "running", "unknown_unreachable"):
                     set_task_status(t.task_id, "orphaned",
-                                    error="ComfyUI 队列与历史均无记录，等待人工确认",
+                                    error="队列与历史均无明确结果，等待人工确认",
                                     finished_at=time.time())
-            except Exception:
-                set_task_status(t.task_id, "unknown_unreachable",
-                                stage="后端不可达，状态未知")
         elif t.status == "muxing":
-            info = task_dub(t)
-            out = t.mux_output or info.get("mux_output")
-            if out and os.path.isfile(os.path.join(OUT_ROOT, out)):
+            out = t.mux_output or dub_output_name(t)
+            if os.path.isfile(os.path.join(OUT_ROOT, out)):
                 set_task_status(t.task_id, "succeeded", finished_at=time.time())
             else:
                 set_task_status(t.task_id, "orphaned",
                                 error="混流结果缺失，等待人工确认", finished_at=time.time())
     with QUEUE_CV:
         QUEUE_CV.notify_all()
+
+
+class ComfyRejected(Exception):
+    """ComfyUI 明确的 4xx 拒绝：确定未被接受，可以判 failed。"""
+
+    def __init__(self, status, detail):
+        self.status = status
+        self.detail = detail
+        super().__init__(f"HTTP {status}: {detail}")
+
+
+class ComfyUncertain(Exception):
+    """传输失败 / 5xx / 解析失败：无法确认 ComfyUI 是否接受，禁止自动重提。"""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
 
 
 def http_json(path, payload=None, timeout=120):
@@ -769,7 +976,7 @@ def http_json(path, payload=None, timeout=120):
                                      headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+            raw = r.read()
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         try:
@@ -777,7 +984,16 @@ def http_json(path, payload=None, timeout=120):
             detail = j.get("node_errors") or j.get("error") or body
         except Exception:
             detail = body
-        raise HTTPException(400, json.dumps(detail, ensure_ascii=False)[:1200])
+        detail = json.dumps(detail, ensure_ascii=False)[:1200]
+        if 400 <= e.code < 500:
+            raise ComfyRejected(e.code, detail)
+        raise ComfyUncertain(f"HTTP {e.code}: {detail[:120]}")
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+        raise ComfyUncertain(f"{type(e).__name__}: {str(e)[:160]}")
+    try:
+        return json.loads(raw)
+    except Exception as e:
+        raise ComfyUncertain(f"响应解析失败: {type(e).__name__}")
 
 
 def safe_resolve(root, rel, *, exts=None, allow_root=False, allow_dir=False):
@@ -977,6 +1193,7 @@ def _startup():
     recover_tasks()
     threading.Thread(target=worker_loop, daemon=True).start()
     threading.Thread(target=monitor, daemon=True).start()
+    threading.Thread(target=reconcile_loop, daemon=True).start()
 
 
 @app.get("/")
