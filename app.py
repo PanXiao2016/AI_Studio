@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import uvicorn
@@ -129,7 +129,14 @@ CLAIMED = set()                    # Worker 已认领（取消不可再报成功
 _FINISH_CLAIMED = set()            # 完成认领，保证 finish_task 幂等
 _MUX_CLAIMED = set()               # 混流认领，保证 DUB 只启动一次
 _CLAIM_LOCK = threading.RLock()    # 上述集合的统一锁
+_TASK_LOCKS = {}                   # task_id -> RLock，按任务隔离的字段级同步
+_TASK_LOCKS_GUARD = threading.Lock()
 LEGACY_CURRENT_ID = None           # 旧前端当前展示任务的 task_id
+
+
+def task_lock(task_id):
+    with _TASK_LOCKS_GUARD:
+        return _TASK_LOCKS.setdefault(task_id, threading.RLock())
 
 
 @dataclass
@@ -271,29 +278,108 @@ class TaskStore:
         return task
 
     def get(self, task_id):
-        if task_id in TASKS:
-            return TASKS[task_id]
-        row = self.connect().execute(
-            "SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        return TaskRecord.from_row(row)
+        """返回副本，避免调用方直接改动 TASKS 中的共享可变对象。"""
+        with task_lock(task_id):
+            if task_id in TASKS:
+                return replace(TASKS[task_id])
+            row = self.connect().execute(
+                "SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            return TaskRecord.from_row(row)
+
+    def patch(self, task_id, *, force=False, **fields):
+        """字段级原子更新：DB 先提交，再同步 TASKS 缓存。
+
+        默认禁止用非终态覆盖已确认终态，也禁止两个不同终态互相覆盖；
+        force=True 仅供显式人工确认使用。
+        """
+        fields = {k: v for k, v in fields.items()
+                  if k in TaskRecord._COLS and k != "task_id"}
+        if not fields:
+            return self.get(task_id)
+        with task_lock(task_id):
+            conn = self.connect()
+            with self._wlock:
+                try:
+                    row = conn.execute(
+                        "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    if row is None:
+                        return None
+                    cur_status = row["status"]
+                    new_status = fields.get("status")
+                    if not force and cur_status in TERMINAL_STATES:
+                        # 终态后拒绝任何旧事件回写：状态、阶段、节点、时间线
+                        for k in ("status", "stage", "node", "timeline_json"):
+                            fields.pop(k, None)
+                    if not fields:
+                        return self.get(task_id)
+                    conn.execute(
+                        "UPDATE tasks SET " + ",".join(f"{k}=?" for k in fields) +
+                        " WHERE task_id=?",
+                        tuple(fields.values()) + (task_id,))
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                cached = TASKS.get(task_id)
+                if cached is not None:
+                    for k, v in fields.items():
+                        setattr(cached, k, v)
+            return self.get(task_id)
 
     def update(self, task):
+        """兼容旧调用：转为字段级 patch，保留终态保护。"""
+        return self.patch(task.task_id, **{
+            c: getattr(task, c) for c in TaskRecord._COLS if c != "task_id"})
+
+    # ---- 执行权占用（持久化在 meta 表，不改 DDL）----
+    def exec_owner(self):
+        row = self.connect().execute(
+            "SELECT value FROM meta WHERE key='execution_owner'").fetchone()
+        return row["value"] if row and row["value"] else None
+
+    def claim_exec(self, task_id):
+        """仅当无 owner 或 owner 就是自己时占用成功。"""
         conn = self.connect()
-        cols = [c for c in TaskRecord._COLS if c != "task_id"]
         with self._wlock:
             try:
-                conn.execute("UPDATE tasks SET " + ",".join(f"{c}=?" for c in cols) +
-                             " WHERE task_id=?",
-                             tuple(getattr(task, c) for c in cols) + (task.task_id,))
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='execution_owner'").fetchone()
+                cur = row["value"] if row and row["value"] else None
+                if cur and cur != task_id:
+                    return False
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES('execution_owner',?)",
+                    (task_id,))
                 conn.commit()
+                return True
             except Exception:
                 try:
                     conn.rollback()
                 except Exception:
                     pass
                 raise
-        TASKS[task.task_id] = task
-        return task
+
+    def release_exec(self, task_id):
+        conn = self.connect()
+        with self._wlock:
+            try:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='execution_owner'").fetchone()
+                if not row or row["value"] != task_id:
+                    return False
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES('execution_owner','')")
+                conn.commit()
+                return True
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
 
     def bind_prompt(self, task_id, prompt_id, guard=None):
         """绑定 ComfyUI prompt_id；UNIQUE 冲突即失败，不覆盖已有绑定。"""
@@ -315,14 +401,15 @@ class TaskStore:
                 except Exception:
                     pass
                 raise
-        task = TASKS.get(task_id)
-        if task is not None:
-            task.prompt_id = prompt_id
-            task.submitted_at = at
-            task.guard_json = gj
-            task.status = "submitted"
-        PID_INDEX[prompt_id] = task_id
-        return task
+        with task_lock(task_id):
+            task = TASKS.get(task_id)
+            if task is not None:
+                task.prompt_id = prompt_id
+                task.submitted_at = at
+                task.guard_json = gj
+                task.status = "submitted"
+            PID_INDEX[prompt_id] = task_id
+            return replace(task) if task is not None else None
 
     def list_tasks(self, limit=50, status=None):
         sql = "SELECT * FROM tasks"
@@ -458,14 +545,11 @@ def publish_legacy(task=None):
 
 
 def set_task_status(task_id, status, **fields):
-    t = STORE.get(task_id) if STORE is not None else None
+    if STORE is None:
+        return None
+    t = STORE.patch(task_id, status=status, **fields)
     if t is None:
         return None
-    t.status = status
-    for k, v in fields.items():
-        if hasattr(t, k):
-            setattr(t, k, v)
-    STORE.update(t)
     publish_legacy(t)
     if status in TERMINAL_STATES:
         notify_terminal()
@@ -565,10 +649,14 @@ def reconcile_one(task_id):
         live = {i[1] for i in q.get("queue_running", [])} \
              | {i[1] for i in q.get("queue_pending", [])}
     except Exception:
-        with _lock:
-            if t.status not in TERMINAL_STATES:
-                t.stage = "后端不可达，状态未知"
-                STORE.update(t)
+        # P1-3：后端不可达 -> 明确的不确定状态，写入 DB + 内存，通知等待线程；
+        # 执行权占用保持不变，由周期对账继续接管，绝不判定成功/失败。
+        cur = STORE.get(task_id)
+        if cur and cur.status not in TERMINAL_STATES:
+            cur = STORE.patch(task_id, status="unknown_unreachable",
+                              stage="后端不可达，状态未知")
+            publish_legacy(cur)
+            notify_terminal()
         return
     if t.prompt_id in live:
         return                              # 仍在执行，保持占用
@@ -577,16 +665,29 @@ def reconcile_one(task_id):
 
 
 def wait_terminal(task_id):
-    """R1：超时只触发对账，不释放 GPU 执行权；确认终态才返回。"""
+    """R1：只有确认终态且执行权已释放才返回；超时只触发对账。"""
     while True:
+        t = STORE.get(task_id)
+        terminal = t is None or t.status in TERMINAL_STATES
+        owner = STORE.exec_owner() if STORE is not None else None
+        if terminal and owner != task_id:
+            return
         deadline = time.time() + TASK_WAIT_S
         while time.time() < deadline:
-            t = STORE.get(task_id)
-            if t is None or t.status in TERMINAL_STATES:
-                return
             with _TASK_CV:
-                _TASK_CV.wait(timeout=1.0)
-        reconcile_one(task_id)              # 超时后对账，随后继续等待
+                _TASK_CV.wait(timeout=min(1.0, max(0.05, deadline - time.time())))
+            t = STORE.get(task_id)
+            owner = STORE.exec_owner() if STORE is not None else None
+            if (t is None or t.status in TERMINAL_STATES) and owner != task_id:
+                return
+        reconcile_one(task_id)              # 超时对账，失败保持不确定并继续阻塞
+
+
+def wait_exec_released(task_id):
+    """提交结果不确定且无可靠 prompt_id 时，阻塞到显式人工解除。"""
+    while STORE is not None and STORE.exec_owner() == task_id:
+        with _TASK_CV:
+            _TASK_CV.wait(timeout=1.0)
 
 
 def dub_output_name(task):
@@ -630,19 +731,18 @@ def _dub_mux_task(task_id, audio):
                             "-File", MUX_PS1, "-Video", src, "-Audio", audio_abs,
                             "-Out", out], capture_output=True, text=True, timeout=600)
         ok = r.returncode == 0 and os.path.isfile(out)
-        task.mux_state = "done" if ok else "error"
-        task.mux_output = os.path.basename(out) if ok else None
-        task.status = "succeeded" if ok else "failed"
-        task.error = None if ok else (r.stderr or "")[-300:]
+        fields = {"mux_state": "done" if ok else "error",
+                  "mux_output": os.path.basename(out) if ok else None,
+                  "status": "succeeded" if ok else "failed",
+                  "error": None if ok else (r.stderr or "")[-300:]}
         if ok:
-            task.outputs_json = json.dumps(
+            fields["outputs_json"] = json.dumps(
                 [{"filename": os.path.basename(out), "type": "output"}], ensure_ascii=False)
     except Exception as e:
-        task.mux_state = "error"
-        task.status = "failed"
-        task.error = str(e)[:300]
-    task.finished_at = time.time()
-    STORE.update(task)
+        fields = {"mux_state": "error", "status": "failed", "error": str(e)[:300]}
+    fields["finished_at"] = time.time()
+    task = STORE.patch(task_id, **fields)
+    STORE.release_exec(task_id)
     publish_legacy(task)
     notify_terminal()
 
@@ -682,21 +782,19 @@ def finish_task(task_id, ok=None, error=None):
             _FINISH_CLAIMED.discard(task_id)
         return
 
-    task.outputs_json = json.dumps(outputs, ensure_ascii=False)
     if ok and task.kind == "dub" and audio:
-        task.mux_state = "pending"
-        task.status = "muxing"
-        task.stage = "混流中"
-        STORE.update(task)                  # DB 成功后才同步内存
+        task = STORE.patch(task_id, outputs_json=json.dumps(outputs, ensure_ascii=False),
+                           mux_state="pending", status="muxing", stage="混流中")
         publish_legacy(task)
         start_mux(task_id, audio)
         return
 
-    task.status = "succeeded" if ok else "failed"
-    task.stage = "完成" if ok else "失败"
-    task.error = error
-    task.finished_at = time.time()
-    STORE.update(task)
+    # 远端已明确终态：先落库，再释放执行权，最后通知等待线程
+    task = STORE.patch(task_id, status=("succeeded" if ok else "failed"),
+                       stage=("完成" if ok else "失败"), error=error,
+                       finished_at=time.time(),
+                       outputs_json=json.dumps(outputs, ensure_ascii=False))
+    STORE.release_exec(task_id)
     publish_legacy(task)
     notify_terminal()
 
@@ -720,23 +818,26 @@ def process_event(msg):
             finish_from_history(task_id)   # executing=null 不代表成功，按 history 判定
             return
         now = time.time()
-        if not task.started_at:
-            task.started_at = now
-            task.status = "running"
-        task.node = str(node)
-        try:
-            table = stage_table(task.kind, task.paradigm)
-            task.stage = table.get(str(node), task.stage)
-        except Exception:
-            pass
-        try:
-            tl = json.loads(task.timeline_json) if task.timeline_json else []
-        except Exception:
-            tl = []
-        tl.append({"node": str(node), "t": round(now - (task.started_at or now), 2)})
-        task.timeline_json = json.dumps(tl)
-        STORE.update(task)
-        publish_legacy(task)
+        # P1-4：在同一把按任务锁内完成读取→合并→写入，避免旧快照覆盖新状态
+        with task_lock(task_id):
+            cur = STORE.get(task_id)
+            if cur is None or cur.status in TERMINAL_STATES or cur.status == "muxing":
+                return
+            patch = {"node": str(node), "started_at": cur.started_at or now}
+            if not cur.started_at:
+                patch["status"] = "running"
+            try:
+                patch["stage"] = stage_table(cur.kind, cur.paradigm).get(str(node), cur.stage)
+            except Exception:
+                pass
+            try:
+                tl = json.loads(cur.timeline_json) if cur.timeline_json else []
+            except Exception:
+                tl = []
+            tl.append({"node": str(node), "t": round(now - (cur.started_at or now), 2)})
+            patch["timeline_json"] = json.dumps(tl)
+            cur = STORE.patch(task_id, **patch)
+            publish_legacy(cur)
     elif typ == "execution_success":
         finish_task(task_id, True)
     elif typ == "execution_error":
@@ -752,12 +853,16 @@ def poll_active_tasks():
             finish_from_history(t.task_id)   # 按 history 实际状态判定，不猜成功
 
 
-def _worker_once():
-    """取一个任务并推进到等待终态；认领与取消共用同一把锁。"""
+def _worker_once(task_id=None):
+    """取一个任务并推进；执行权占用先于任何 /prompt 调用持久化。"""
     with QUEUE_CV:
-        if not QUEUE:
-            return False
-        task_id = QUEUE.popleft()
+        if task_id is None:
+            if not QUEUE:
+                return False
+            owner = STORE.exec_owner() if STORE is not None else None
+            if owner:
+                return False                 # 不变量 A：有占用就不消费队列
+            task_id = QUEUE.popleft()
         CLAIMED.add(task_id)                 # R4：认领后取消不可再报成功
     try:
         task = STORE.get(task_id) if STORE is not None else None
@@ -766,6 +871,13 @@ def _worker_once():
         if task.cancel_requested:
             set_task_status(task_id, "canceled", finished_at=time.time())
             return True
+
+        # 先占用执行权，再做任何可能影响远端任务的动作
+        if not STORE.claim_exec(task_id):
+            with QUEUE_CV:
+                if task_id not in QUEUE:
+                    QUEUE.append(task_id)
+            return False
 
         set_task_status(task_id, "submitting", stage="准备提交")
         try:
@@ -779,20 +891,27 @@ def _worker_once():
             STORE.bind_prompt(task_id, pid, guard)   # DB 先，PID_INDEX 后
             publish_legacy(STORE.get(task_id))
         except ComfyRejected as e:
-            # R6：明确 4xx 拒绝，确定未被接受
+            # 明确 4xx：ComfyUI 确定未接受，可以释放执行权
             set_task_status(task_id, "failed",
                             error=f"ComfyUI 拒绝({e.status}): {str(e.detail)[:300]}",
                             finished_at=time.time())
+            STORE.release_exec(task_id)
+            notify_terminal()
             return True
         except Exception as e:
-            # R6：传输失败 / 5xx / 解析失败，无法确认，不自动重提
+            # 提交结果不确定：保留执行权，绝不自动重提，阻塞至人工确认
             reason = getattr(e, "reason", f"{type(e).__name__}: {str(e)[:120]}")
-            set_task_status(task_id, "orphaned",
+            cur = STORE.get(task_id)
+            st = "unknown_unreachable" if cur and cur.prompt_id else "orphaned"
+            set_task_status(task_id, st,
+                            stage=("后端不可达，状态未知" if st == "unknown_unreachable"
+                                   else "提交结果待确认"),
                             error=f"提交结果不确定，未自动重提: {reason}",
                             finished_at=time.time())
+            wait_exec_released(task_id)      # fail-closed：等显式人工解除
             return True
 
-        wait_terminal(task_id)               # R1：确认终态才返回
+        wait_terminal(task_id)               # 确认终态且执行权释放才返回
         return True
     finally:
         with QUEUE_CV:
@@ -800,11 +919,15 @@ def _worker_once():
 
 
 def worker_loop():
-    """唯一 GPU Worker：一次只处理一个任务，等终态后再取下一个。"""
+    """唯一 GPU Worker：先确认无执行占用，再消费队列。"""
     while True:
         with QUEUE_CV:
             while not QUEUE:
                 QUEUE_CV.wait(timeout=1.0)
+            owner = STORE.exec_owner() if STORE is not None else None
+            if owner:
+                QUEUE_CV.wait(timeout=1.0)    # 不变量 D：有占用就不提交新任务
+                continue
         try:
             _worker_once()
         except Exception:
@@ -904,11 +1027,27 @@ def reconcile_loop():
         time.sleep(RECONCILE_INTERVAL_S)
 
 
+def _restore_exec_owner():
+    """启动时先恢复执行占用：宁可阻塞，不把不确定任务放行。"""
+    owner = STORE.exec_owner()
+    if owner:
+        return owner
+    uncertain = [t for t in STORE.list_tasks(limit=1000)
+                 if t.status in ("submitting", "submitted", "running", "muxing",
+                                 "orphaned", "unknown_unreachable")]
+    if uncertain:
+        newest = max(uncertain, key=lambda t: t.created_at)
+        STORE.claim_exec(newest.task_id)
+        return newest.task_id
+    return None
+
+
 def recover_tasks():
-    """启动对账；queued 先恢复，其余按可达性对账，不确定不自动重提。"""
+    """启动对账；先恢复执行占用，再恢复 queued，Worker 由占用状态门控。"""
     if STORE is None:
         return
-    _requeue_queued()                       # R2：先恢复 queued，不受可达性影响
+    _restore_exec_owner()                   # 不变量 D：先占用后排队
+    _requeue_queued()                       # queued 留在队列，但不被 Worker 消费
     try:
         live = _live_pids()
     except Exception:
@@ -1290,6 +1429,40 @@ def get_task_api(task_id: str):
 @app.post("/api/tasks/{task_id}/cancel")
 def cancel_task_api(task_id: str):
     return cancel_task(task_id)
+
+
+class ResolveReq(BaseModel):
+    resolution: str                 # succeeded | failed | canceled
+    note: str = ""
+    release_execution: bool = False  # 必须显式确认才解除执行占用
+
+
+@app.post("/api/tasks/{task_id}/resolve-unknown")
+def resolve_unknown(task_id: str, req: ResolveReq):
+    """人工确认不确定任务；note 写入 error 字段留痕，可审计。"""
+    t = STORE.get(task_id) if STORE is not None else None
+    if t is None:
+        raise HTTPException(404, "任务不存在")
+    if t.status not in ("orphaned", "unknown_unreachable",
+                        "submitting", "submitted", "running"):
+        raise HTTPException(409, {"reason": "not_uncertain", "status": t.status})
+    if req.resolution not in ("succeeded", "failed", "canceled"):
+        raise HTTPException(400, "resolution 必须是 succeeded/failed/canceled")
+
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    audit = f"[人工确认 {stamp}] {req.resolution}; note={req.note}"[:500]
+    t = STORE.patch(task_id, force=True, status=req.resolution,
+                    stage="人工确认", error=audit, finished_at=time.time())
+    released = False
+    if req.release_execution:
+        released = STORE.release_exec(task_id)
+        with _CLAIM_LOCK:
+            _FINISH_CLAIMED.discard(task_id)
+            _MUX_CLAIMED.discard(task_id)
+    publish_legacy(t)
+    notify_terminal()
+    return {"task_id": task_id, "status": t.status,
+            "execution_released": released, "audit": audit}
 
 
 class KeyframeReq(BaseModel):
