@@ -188,7 +188,7 @@ ComfyUI `/history` 前后均 **3 条**（B4-1/B4-2 历史），`/queue` 前后�
 1. **未做真实浏览器点击验收**：布局对齐、滚动、toast、悬停按钮等仅经 DOM 桩与静态结构断言；1440×920 实际渲染效果需人工打开桌面窗口确认。
 2. **未做任何真实生成验收**：六条链路的运行级回归仅覆盖「拒绝性参数 + dry/probe 组装 + 源码逐字一致」；SDXL/Wan/H3/Animate/Qwen 的实际出图出片能力沿用 B4-1/B4-2 历史实测，本轮未重跑。
 3. **外部 LLM 通道未对真实服务实测**：OpenAI-compatible/Ollama 仅以桩验证闸门、载荷与回退；真实服务连通性、时延与输出质量未验证（本轮禁止外网依赖与安装）。
-4. I2I 跑道前端步数默认改为 API 默认 8（原前端继承 T2I 的 28）；属明示的 UI 默认值变化，API 语义未动。
+4. ~~I2I 跑道前端步数默认改为 API 默认 8（原前端继承 T2I 的 28）~~ **已作废**：B4-UI-R1 核验确认该变化属未经授权的请求行为变化，已将 `#i2iSteps` 恢复为 **28**（详见 §10）；后端 `I2IReq.steps=8` 保持不变。
 5. 视频跑道负向提示词由原「共享 SDXL 负向框」改为各跑道独立框（初始值同为 DEFAULT_NEG）；提交字段与默认语义不变，但用户改 T2I 负向不再联动视频跑道（符合任务书「不强制统一参数」方向，如需联动另行授权）。
 6. 离线 Skill 为确定性关键词模板，未命中词回退默认基线，**不是**语义理解引擎；复杂意图建议人工润色后再应用。
 7. 验证脚本与证据 JSON 为本地未跟踪 dotfile（沿用 B4-2 惯例不入库）；如需长期归档另行授权。
@@ -203,3 +203,40 @@ node .b4_ui_fe_verify.js                           # DOM 桩 62 项（零浏览�
 # 手工体验：POST http://127.0.0.1:8090/api/prompt/assist
 #   {"workflow_type":"qwen_edit","user_input":"把背景换成清晨庭院","provider":"offline"}
 ```
+---
+
+## 10. B4-UI-R1：前端默认请求行为差异核验与修正（2026-12-03）
+
+### 10.1 Img2Img 默认 steps
+
+| 版本 / 状态 | `#i2iSteps` 或等价控件默认值 | `genI2I()` 读取来源 | 实际 payload |
+|---|---|---|---|
+| `ae1772116cfd808c3c3a9d213dd837e3d7c9eec5`（基线） | `#steps` = **28**（`index.html:81`） | `+$("steps").value`（`index.html:664`） | `steps: 28` |
+| `bf4251b672df1a1884004b0bb0ddba3c2b2c4f90`（当前正式 Commit） | 独立 `#i2iSteps` = **8**（`index.html:225`） | `+$("i2iSteps").value`（`index.html:1092`） | `steps: 8` |
+| 本轮工作区（Qoder 中断前已改，尚未提交） | `#i2iSteps` = **28** | `+$("i2iSteps").value`（未改） | `steps: 28` |
+
+- **确认结果**：`index.html:225` 的 `value` 已为 28；`genI2I()` 仍从 `i2iSteps` 读取；请求 JSON 显式携带数值型
+  `steps: +$("i2iSteps").value`，用户不操作时即 `steps: 28`。
+- **后端**：`I2IReq.steps: int = 8`（`app.py:1532`）在 `ae17721` 与 `bf4251b` 中完全相同，本轮**保持不变**；
+  正常前端请求显式传 steps，不会走该缺省值。`app.py:1569` 将 `req.steps` 原样写入 KSampler。
+- **本轮动作**：仅保留工作区已有的一行前端默认值修正，未新增、未回退其他字段，未修改 `app.py`。
+- **判定**：默认请求行为恢复到基线 28。
+
+### 10.2 视频负向提示词（保持原状）
+
+| Workflow | 字段名 | 默认值 | 用户留空时 | 后端处理 |
+|---|---|---|---|---|
+| Wan Loop | `negative` | `DEFAULT_NEG` | 发送空字符串 `""` | `VideoReq.negative = DEFAULT_NEG`（`app.py:1636`）；WF_B node12 注入（`app.py:1762`） |
+| H3 Audio | `negative` | `DEFAULT_NEG` | 发送空字符串 `""` | 同上请求模型；**现有 H3 工作流不注入该字段**（`app.py:1713` 仅用 prompt+sound），前后版本一致 |
+| Animate | `negative` | `DEFAULT_NEG` | 发送空字符串 `""` | 同上请求模型；注入 `api["7"]["inputs"]["text"]`（`app.py:1689`） |
+
+- 控件 ID 由共享 `#neg` 拆为 `#wanNeg` / `#h3Neg` / `#animNeg`（`index.html:387/471/557`），
+  boot 均填 `DEFAULT_NEG`（`index.html:728-730`）；这**仅属 UI 结构变化**，不改变 payload 字段名、空值形态与后端行为。
+- 字段省略、空字符串与 null 是三种不同行为：两版实际均为**显式发送空字符串**，不是省略也不是 null。
+- **本轮未修改任何视频业务代码**。
+
+### 10.3 测试范围与边界
+
+- 只进行了 Git Diff 与源码静态比对；**未重跑 B4-UI 的 157 项测试**。
+- **未做浏览器实测**、**未做 GPU 生成**、**未重启服务**、**未调用 enqueue_task 或 `/prompt`**。
+- 未修改 `app.py`、B2 队列内核、任何工作流模板；未暂存或提交五个 `.b4_ui_*` 未跟踪文件；`.workbuddy-ai/` 保留。

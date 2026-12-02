@@ -183,9 +183,21 @@ enqueue_task 调用、0 次 ComfyUI /prompt 提交**；ComfyUI 未重启；B2 �
 4. **前端助手联动**：每跑道意图输入 + ✨按钮 + 3 个快捷场景词 + 预览/应用/撤销；
    空字段直填、非空须显式替换、可撤销、失败不清空用户内容；i2i edit_scope 只传助手。
 5. **本轮修复**：H3 Skill 对「无背景音乐」的否定语义误加配乐 → 显式否定优先（NO_MUSIC_KEYS）。
-6. **明示的 UI 默认值变化**：I2I 跑道步数默认取 API 默认 8（原继承 T2I 的 28）；
-   视频跑道负向框独立（初始值同 DEFAULT_NEG）。API 语义均未改。
+6. **UI 默认值（B4-UI-R1 已更正）**：I2I 跑道步数默认恢复为 **28**（曾短暂设为 8，属未经授权的请求行为变化，已修正）；
+   视频跑道负向框独立（初始值同 DEFAULT_NEG）。API 语义均未改，详见 §11。
 7. **未验证项**（不得视为通过）：真实浏览器点击、真实生成回归、外部 LLM 真实服务连通。
    验证脚本为本地未跟踪 dotfile：`.b4_ui_verify.py` / `.b4_ui_http_verify.py` /
    `.b4_ui_fe_verify.js` / `.b4_ui_http_evidence.json`。
 8. 8090 现以无窗口 uvicorn 后台进程运行新代码；`desktop.py` 未改，桌面启动会自动附着复用。
+
+## 11. B4-UI-R1：默认请求行为核验与修正（2026-12-03）
+
+- 核验结论：Img2Img 前端默认 steps 从基线 28 变为 8，属未经授权的请求行为变化；
+  已保留 Qoder 中断前的修正，将 `#i2iSteps` 恢复为 **28**，`genI2I()` 仍显式发送数值型 `steps`。
+- 后端 `I2IReq.steps = 8`（`app.py:1532`）**保持不变**：正常前端请求显式传 steps，不使用该缺省值。
+- 视频负向提示词行为与基线一致：Wan / H3 / Animate 均显式发送字段 `negative`，
+  默认 `DEFAULT_NEG`，用户留空发送空字符串 `""`（非 null、非省略）；H3 工作流不注入 negative 的既有行为保持原状。
+- 控件 ID 从共享 `#neg` 拆为 `#wanNeg` / `#h3Neg` / `#animNeg` 仅属 UI 结构变化，不改变请求 payload 与后端处理。
+- 本轮**未修改** B2 队列内核、`app.py`、工作流模板与六条生成接口；**零 GPU 生成**，
+  未重跑 B4-UI 157 项测试，未做浏览器实测，未重启服务。
+- 详细逐项对照见 `B4-UI_ACCEPTANCE_REPORT.md` §10。
