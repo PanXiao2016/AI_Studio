@@ -166,6 +166,23 @@
           <button onclick="uploadVideo()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">上传</button>
         </div>
         <p class="text-[11px] text-amber-400/80 mt-1">提示词只描述参考图的人物与背景外观，<b>不要写动作</b>；动作由驱动视频决定。</p>
+
+        <div id="cropWrap" class="mt-3 hidden">
+          <div class="flex items-center justify-between mb-1">
+            <span class="text-xs text-slate-400">水平取景偏移（crop_x）</span>
+            <span id="cropVal" class="text-xs text-indigo-300 tabular-nums">0 px</span>
+          </div>
+          <input id="cropX" type="range" min="0" max="0" step="1" value="0"
+                 class="w-full accent-indigo-500" oninput="onCropInput()" />
+          <div class="flex items-center justify-between text-[10px] text-slate-600 mb-2">
+            <span>0</span><span id="cropMax">0</span>
+          </div>
+          <div class="rounded-lg overflow-hidden thumb flex items-center justify-center" style="aspect-ratio:512/896">
+            <img id="cropPrev" class="w-full h-full object-contain hidden" alt="512×896 裁切预览" />
+            <span id="cropMsg" class="text-[10px] text-slate-500 px-2 text-center">选择驱动视频后显示裁切预览</span>
+          </div>
+          <p class="text-[10px] text-slate-600 mt-1">预览为后端 FFmpeg 真实裁切（512×896），非 CSS 拉伸。</p>
+        </div>
       </div>
 
       <label class="flex items-center gap-2 mb-3 pblock" data-p="flf">
@@ -207,7 +224,7 @@
 
 <script>
 const S = { lora:null, batch:1, paradigm:"flf",
-            start:null, end:null, drive:null, driverName:null, presets:[],
+            start:null, end:null, drive:null, driverName:null, presets:[], drivers:[],
             lastStatus:null, busy:false };
 const $ = id => document.getElementById(id);
 const ENGINE = { t2v:"Wan2.2 Q4 · T2V 近似", i2v:"Wan2.2 Q4 · I2V",
@@ -248,6 +265,7 @@ async function boot(){
   }catch(e){}
   try{
     const dv = await api("/api/drivers");
+    S.drivers = dv;
     $("driver").innerHTML = `<option value="">手动上传…</option>` +
       dv.map(d=>`<option value="${d.name}">${d.name}（${d.w}×${d.h}）</option>`).join("");
   }catch(e){}
@@ -350,8 +368,62 @@ function applyPreset(){
 
 function pickDriver(){
   const v=$("driver").value;
-  if(!v){ S.driverName=null; $("driveName").value=""; return; }
+  if(!v){ S.driverName=null; $("driveName").value=""; hideCrop(); return; }
   S.driverName=v; S.drive=null; $("driveName").value=v;
+  setupCrop((S.drivers||[]).find(d=>d.name===v));
+}
+
+/* ---- Animate crop_x 滑块 + 后端真实裁切预览 ---- */
+let _cropTimer=null, _cropCtrl=null, _cropURL=null;
+const CROP_W=512, CROP_H=896;
+
+function hideCrop(){
+  $("cropWrap").classList.add("hidden");
+  if(_cropTimer){ clearTimeout(_cropTimer); _cropTimer=null; }
+  if(_cropCtrl){ _cropCtrl.abort(); _cropCtrl=null; }
+}
+
+function setupCrop(d){
+  if(!d || !d.crop_ok || !(d.width>=CROP_W) || !(d.height>=CROP_H)){ hideCrop(); return; }
+  const max = Math.max(0, d.width - CROP_W);
+  const def = Math.min(Math.max(d.default_crop_x||0, 0), max);
+  $("cropX").min = 0; $("cropX").max = max; $("cropX").value = def;
+  $("cropMax").textContent = max;
+  $("cropVal").textContent = def + " px";
+  $("cropWrap").classList.remove("hidden");
+  requestCropPreview();
+}
+
+function onCropInput(){
+  $("cropVal").textContent = $("cropX").value + " px";
+  if(_cropTimer) clearTimeout(_cropTimer);
+  _cropTimer = setTimeout(()=>{ _cropTimer=null; requestCropPreview(); }, 140);
+}
+
+function requestCropPreview(){
+  const name = S.driverName;
+  if(!name || $("cropWrap").classList.contains("hidden")) return;
+  if(_cropCtrl) _cropCtrl.abort();
+  const ctrl = new AbortController(); _cropCtrl = ctrl;
+  const x = +$("cropX").value;
+  const url = `/api/driver-preview?name=${encodeURIComponent(name)}&crop_x=${x}`;
+  $("cropMsg").textContent = "生成预览…";
+  $("cropMsg").classList.remove("hidden");
+  fetch(url, {signal: ctrl.signal}).then(async r=>{
+    if(!r.ok){ let t=await r.text(); try{ t=JSON.parse(t).detail||t; }catch(e){} throw new Error(t); }
+    const blob = await r.blob();
+    if(_cropURL) URL.revokeObjectURL(_cropURL);
+    _cropURL = URL.createObjectURL(blob);
+    $("cropPrev").src = _cropURL;
+    $("cropPrev").classList.remove("hidden");
+    $("cropMsg").classList.add("hidden");
+    $("cropPrev").dataset.cropX = r.headers.get("X-Crop-X") || "";
+  }).catch(e=>{
+    if(e.name === "AbortError") return;
+    $("cropPrev").classList.add("hidden");
+    $("cropMsg").classList.remove("hidden");
+    $("cropMsg").textContent = "预览失败：" + e.message;
+  }).finally(()=>{ if(_cropCtrl===ctrl) _cropCtrl=null; });
 }
 
 function uploadVideo(){
@@ -363,6 +435,7 @@ function uploadVideo(){
       if(!r.ok) throw new Error(await r.text());
       const d=await r.json();
       S.drive=d.name; S.driverName=null; $("driver").value=""; $("driveName").value=d.name;
+      hideCrop();
     }catch(e){ alert("上传失败："+e.message); }
     inp.accept="image/*";
   };
@@ -410,6 +483,7 @@ async function genVideo(){
       else if(S.drive){ body.driving_video=S.drive; }
       else { alert("请选择内置驱动素材或上传 MP4"); return; }
       body.width=464; body.height=816; body.length=33;
+      if(S.driverName && !$("cropWrap").classList.contains("hidden")) body.crop_x = +$("cropX").value;
     }
     if(p==="h3"){
       body.width=+$("h3W").value; body.height=+$("h3H").value; body.length=+$("h3L").value;

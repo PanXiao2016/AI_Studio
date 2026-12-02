@@ -27,7 +27,7 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -49,6 +49,9 @@ TPL_DUB = os.path.join(TPL_DIR, "mmaudio_v2a_api.json")
 MUX_PS1 = os.path.join(TPL_DIR, "mmaudio_mux.ps1")
 DRIVER_DIRS = [r"D:\Downloads\HYC", r"D:\AI创作\workflows\自制HYC"]
 VIDEO_EXTS = (".mp4", ".webm", ".mov")
+# Animate 驱动视频裁切窗口（与 templates/animate_wan2.json 节点 16 ImageCrop 一致）
+CROP_W = 512
+CROP_H = 896
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ---- P1-2 / B1 数据层常量 ----
@@ -1570,7 +1573,7 @@ class VideoReq(BaseModel):
     height: int = 832
     length: int = 49
     sound: str | None = None
-    crop_x: int = 0
+    crop_x: int | None = None   # Animate：水平裁切起点；None = 默认居中
     crop_y: int = 0
     dry: bool = False
 
@@ -1584,6 +1587,7 @@ def gen_video(req: VideoReq):
             raise HTTPException(400, "动作迁移需要角色参考图")
         drv = req.driving_video
         cx, cy = req.crop_x, req.crop_y
+        src_w = src_h = 0
         if req.driver_name:
             src = find_driver(req.driver_name)
             if not src:
@@ -1592,10 +1596,19 @@ def gen_video(req: VideoReq):
             shutil.copy2(src, os.path.join(INPUT_ROOT, alias))
             drv = alias
             try:
-                w, h = probe_wh(src)
-                cx, cy = max(0, (w - 512) // 2), max(0, (h - 896) // 2)
+                src_w, src_h = probe_wh(src)
+                cx, cy = max(0, (src_w - CROP_W) // 2), max(0, (src_h - CROP_H) // 2)
             except Exception:
                 pass
+        elif drv and req.crop_x is not None:
+            # 上传驱动：仅在显式给了 crop_x 时探尺寸，用于边界钳制
+            try:
+                src_w, src_h = probe_wh(os.path.join(INPUT_ROOT, drv))
+            except Exception:
+                pass
+        # 显式 crop_x：按驱动视频真实宽度钳制到 [0, width-512]；未传则沿用上面的居中值
+        if req.crop_x is not None:
+            cx = min(max(req.crop_x, 0), src_w - CROP_W) if src_w >= CROP_W else max(req.crop_x, 0)
         if not drv:
             raise HTTPException(400, "动作迁移需要驱动视频（选内置素材或上传 MP4）")
         api = json.load(open(TPL_ANIMATE, encoding="utf-8"))
@@ -1612,6 +1625,7 @@ def gen_video(req: VideoReq):
         if req.dry:
             return {"dry": True, "paradigm": p, "nodes": len(api),
                     "ref": api["8"], "drive": drv, "crop": [cx, cy],
+                    "crop_node": dict(api["16"]["inputs"]),
                     "size": [req.width, req.height, req.length]}
         params = dict(req.model_dump())
         params.update(driver_name=req.driver_name, driving_video=drv, crop=[cx, cy])
@@ -1793,9 +1807,46 @@ def drivers():
             except Exception:
                 w = h = 0
             items.append({"name": f, "dir": d, "size": os.path.getsize(p), "w": w, "h": h,
-                          "crop": [max(0, (w - 512) // 2), max(0, (h - 896) // 2)]})
+                          "width": w, "height": h,
+                          "default_crop_x": max(0, (w - CROP_W) // 2),
+                          "crop_ok": bool(w >= CROP_W and h >= CROP_H),
+                          "crop": [max(0, (w - CROP_W) // 2), max(0, (h - CROP_H) // 2)]})
     _DRV.update({"ts": time.time(), "items": items})
     return items
+
+
+@app.get("/api/driver-preview")
+def driver_preview(name: str, crop_x: int = 0):
+    """Animate 驱动视频裁切预览：返回 512×896 的真实裁切 JPEG（不落盘、不走 GPU）。
+
+    name 只允许命中驱动素材库中的文件（经 safe_resolve），不接受任意路径。
+    """
+    src = find_driver(name)
+    if not src:
+        raise HTTPException(404, "驱动素材不存在: " + name)
+    try:
+        w, h = probe_wh(src)
+    except Exception:
+        raise HTTPException(400, "无法读取驱动视频元数据")
+    if w < CROP_W or h < CROP_H:
+        raise HTTPException(400, f"视频尺寸 {w}×{h} 不足以裁切 {CROP_W}×{CROP_H}")
+    cx = min(max(int(crop_x), 0), w - CROP_W)
+    cy = (h - CROP_H) // 2
+    t0 = time.perf_counter()
+    r = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", src,
+         "-frames:v", "1", "-an", "-sn", "-dn",
+         "-vf", f"crop={CROP_W}:{CROP_H}:{cx}:{cy}",
+         "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "-"],
+        capture_output=True, timeout=20)
+    if r.returncode != 0 or not r.stdout:
+        msg = (r.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
+        raise HTTPException(500, "裁切预览失败: " + (msg[-1] if msg else "ffmpeg 无输出"))
+    ms = int((time.perf_counter() - t0) * 1000)
+    return Response(content=r.stdout, media_type="image/jpeg",
+                    headers={"X-Crop-X": str(cx), "X-Crop-Y": str(cy),
+                             "X-Crop-W": str(CROP_W), "X-Crop-H": str(CROP_H),
+                             "X-Crop-Ms": str(ms)})
 
 
 @app.get("/api/presets")
