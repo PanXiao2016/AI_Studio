@@ -11,6 +11,7 @@
 - B4-1（SDXL 同底模 Img2Img）提交：`99285a7`
 - B4-2（Qwen-Image-2.1 Base 指令编辑）提交：`97d18a7`（架构总监已正式签收）
 - B4-2-R1（零 GPU 收尾与 Qoder 接管）提交：本轮提交，`git log -1` 可查
+- B4-UI（Lanes & Grid 工作台 + Skill 提示词助手）提交：本轮提交，`git log -1` 可查
 - 最新 main 以 `git rev-parse HEAD` 为准
 - GitHub 仓库：`PanXiao2016/AI_Studio`（Private）
 
@@ -113,6 +114,7 @@ B4-2 遗留：Qwen 指令编辑的 **Peak VRAM 尚未取到实测值**；Qwen �
 ## 8. 验收档案与阅读顺序（必读）
 
 - B4-0 资产报告索引：`B4-0_ASSET_REPORT_INDEX.md`（七份历史资料绝对路径）
+- B4-UI 详细报告：`B4-UI_ACCEPTANCE_REPORT.md`（本轮提交）
 - B4-2 详细报告：`B4-2_ACCEPTANCE_REPORT.md`（本轮提交）
 - B4-1 详细报告：`B4-1_ACCEPTANCE_REPORT.md`（Commit `99285a7`）
 - B3-2 详细报告：`B3-2_ACCEPTANCE_REPORT.md`（Commit `6a390b7`）
@@ -154,3 +156,36 @@ B4-2 遗留：Qwen 指令编辑的 **Peak VRAM 尚未取到实测值**；Qwen �
    SDXL 面板与「发送至改图」入口全部在位；内联 JS `node --check` 通过；本轮 diff 仅
    `index.html` 尺寸文案 2 行。**未做真实浏览器点击验收，未做真实 GPU 生成验收**。
 5. `.workbuddy-ai/` 保留未动（未跟踪目录，不入库）。
+
+## 10. B4-UI：Lanes & Grid 工作台 + Skill 提示词助手（2026-12-02）
+
+基线 `main@ae1772116cfd808c3c3a9d213dd837e3d7c9eec5`，全程 **0 次真实生成、0 次新增
+enqueue_task 调用、0 次 ComfyUI /prompt 提交**；ComfyUI 未重启；B2 内核字节级未改。
+详细证据见 `B4-UI_ACCEPTANCE_REPORT.md`（157/157 项检查通过）。
+
+1. **前端重构**（`index.html`，+890/−289）：上下两分区（图像：SDXL T2I / SDXL Img2Img /
+   Qwen Edit；视频：Wan 循环 / H3 原声 / Animate），六条跑道共用同一套六列网格
+   （Workflow|Engine|Inputs|Params|Status|Output）。全部既有控件 ID、处理函数、请求体
+   字段/默认值/防抖语义保留（DOM 桩 62 项断言）。Wan 跑道内含 flf/i2v/t2v 页签，H3 跑道
+   内含 h3/ref2v 页签，Animate 固定；参数不强制统一（Qwen 无 denoise，Animate 保留
+   crop_x 滑块 + 140ms 防抖实时预览）。顶部常驻 B2 状态条只读自 `/api/tasks`（2.5s 轮询
+   + 既有 WS），不可达时如实显示。历史画廊保留全部既有能力。
+2. **跨跑道接力**：图像跑道 Output 列与画廊图片卡片新增 `→ H3 原声 / → Animate / → Wan 循环`，
+   只填对应跑道真实参考图槽（h3Slot/animSlot/slotStart）+ 预览 + 平滑滚动 + toast，
+   **绝不自动提交**；各槽互不串扰（实测断言）。
+3. **后端新增**（`app.py`，+559/−0 单一插入块）：`POST /api/prompt/assist`，六工作流
+   白名单 + 六套确定性离线 Skill（Danbooru 标签 / 重绘 local·global / Qwen 中文四段式 /
+   Wan 无缝循环 / H3 竖屏原声 / Animate 外观-only）。**不入队、不触 GPU、不写文件**；
+   ref_image 走既有安全路径校验，只回显内部 rel。角色触发词仅来自真实预设且用户点名。
+   外部 OpenAI-compatible / Ollama 为可选通道：B2 空闲只读前置、env 配置、20s 超时、
+   失败一律离线回退；Ollama 需显式 `AI_STUDIO_OLLAMA_CPU_ONLY=1` 且 `num_gpu=0`；
+   外发只含意图文本，绝不外发图片/路径/Key。
+4. **前端助手联动**：每跑道意图输入 + ✨按钮 + 3 个快捷场景词 + 预览/应用/撤销；
+   空字段直填、非空须显式替换、可撤销、失败不清空用户内容；i2i edit_scope 只传助手。
+5. **本轮修复**：H3 Skill 对「无背景音乐」的否定语义误加配乐 → 显式否定优先（NO_MUSIC_KEYS）。
+6. **明示的 UI 默认值变化**：I2I 跑道步数默认取 API 默认 8（原继承 T2I 的 28）；
+   视频跑道负向框独立（初始值同 DEFAULT_NEG）。API 语义均未改。
+7. **未验证项**（不得视为通过）：真实浏览器点击、真实生成回归、外部 LLM 真实服务连通。
+   验证脚本为本地未跟踪 dotfile：`.b4_ui_verify.py` / `.b4_ui_http_verify.py` /
+   `.b4_ui_fe_verify.js` / `.b4_ui_http_evidence.json`。
+8. 8090 现以无窗口 uvicorn 后台进程运行新代码；`desktop.py` 未改，桌面启动会自动附着复用。

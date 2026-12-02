@@ -2255,6 +2255,565 @@ def qwen_edit(req: QwenEditReq):
 _QWEN_LOCK = threading.Lock()
 
 
+# ============================================================================
+# B4-UI：Skill 提示词助手（POST /api/prompt/assist）
+#
+# 隔离边界：
+#   * 纯文本处理：不加载任何图像模型、不访问 ComfyUI、不调用 enqueue_task
+#   * 六个工作流各自独立的离线 Skill 规则模板（确定性、轻量）
+#   * 外部文本 LLM 仅在 B2 空闲且配置存在时可选启用；失败一律离线回退
+#   * Ollama 仅在显式确认 CPU-only（环境变量）时才调用，且带 num_gpu=0
+#   * ref_image 只做本地安全路径校验与存在性确认，绝不上传外部服务
+# ============================================================================
+
+ASSIST_WORKFLOWS = ("sdxl_t2i", "sdxl_i2i", "qwen_edit", "wan_loop", "h3_audio", "animate")
+ASSIST_PROVIDERS = ("auto", "offline", "openai", "ollama")
+ASSIST_MAX_INPUT = 2000          # 用户意图长度上限（字符）
+ASSIST_MAX_REF = 500             # 参考图引用长度上限
+ASSIST_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+ASSIST_HTTP_TIMEOUT = 20         # 外部 LLM 请求超时（秒）
+
+# ---- 离线 Skill 的确定性关键词映射（中文意图 → 标签 / 短语）----
+# 只翻译命中的词；未命中不编造，回退到该工作流的既有默认模板。
+_ASSIST_TAGS = {
+    "subject": [
+        (("少女", "女孩", "女生", "妹子"), "1girl"),
+        (("少年", "男孩", "男生"), "1boy"),
+        (("双人", "两个人", "两人"), "multiple girls"),
+        (("精灵",), "elf, pointy ears"),
+        (("猫耳",), "cat ears"),
+        (("银发", "白发", "银白"), "silver hair"),
+        (("金发",), "blonde hair"),
+        (("黑发",), "black hair"),
+        (("粉发",), "pink hair"),
+        (("蓝发",), "blue hair"),
+        (("长发",), "long hair"),
+        (("短发",), "short hair"),
+        (("双马尾",), "twintails"),
+        (("马尾",), "ponytail"),
+    ],
+    "expression": [
+        (("微笑", "笑容", "温柔的笑"), "smile, gentle smile"),
+        (("大笑", "开心"), "laughing, happy"),
+        (("害羞", "脸红"), "blush, shy"),
+        (("严肃", "冷峻"), "serious, expressionless"),
+        (("眨眼",), "one eye closed, wink"),
+        (("流泪", "哭"), "tears, crying"),
+    ],
+    "outfit": [
+        (("连衣裙", "裙子", "短裙"), "dress"),
+        (("超短裙", "迷你裙"), "miniskirt"),
+        (("吊带",), "camisole, spaghetti strap"),
+        (("丝质", "丝绸", "缎面"), "silk, satin"),
+        (("白色", "白裙"), "white dress"),
+        (("粉色",), "pink clothes"),
+        (("薄荷绿",), "mint green clothes"),
+        (("柠檬黄",), "yellow clothes"),
+        (("水手服", "校服"), "serafuku, school uniform"),
+        (("礼服", "晚礼服"), "evening gown"),
+        (("泳装", "比基尼"), "swimsuit, bikini"),
+        (("和服", "浴衣"), "kimono, yukata"),
+        (("外套", "夹克"), "jacket"),
+        (("毛衣",), "sweater"),
+        (("蕾丝",), "lace trim"),
+        (("过膝袜",), "thighhighs"),
+    ],
+    "action": [
+        (("回眸", "回头", "侧身"), "looking back, turned body"),
+        (("挥手", "招手"), "waving"),
+        (("抬手", "手放在胸前"), "hand on own chest"),
+        (("奔跑", "跑步"), "running"),
+        (("跳跃",), "jumping"),
+        (("坐",), "sitting"),
+        (("躺",), "lying"),
+        (("跳舞", "舞蹈"), "dancing"),
+        (("撩头发", "拨头发"), "hand in own hair"),
+        (("托腮",), "hand on own cheek"),
+    ],
+    "scene": [
+        (("庭院", "花园"), "garden, outdoors"),
+        (("海滩", "海边", "沙滩"), "beach, ocean"),
+        (("森林", "树林"), "forest, trees"),
+        (("城市", "街道", "街头"), "city, street"),
+        (("夜景", "夜晚"), "night, city lights"),
+        (("樱花",), "cherry blossoms"),
+        (("雪", "雪景"), "snow, snowing"),
+        (("雨", "雨中"), "rain"),
+        (("室内", "房间"), "indoors, room"),
+        (("窗边",), "window, sunlight"),
+        (("舞台",), "stage, spotlight"),
+        (("星空", "宇宙"), "starry sky, space"),
+        (("纯色背景", "干净背景"), "simple background, clean background"),
+    ],
+    "composition": [
+        (("特写", "脸部特写"), "close-up, face focus"),
+        (("半身", "胸像"), "upper body, portrait"),
+        (("全身",), "full body"),
+        (("俯视", "俯拍"), "from above"),
+        (("仰视", "仰拍"), "from below"),
+        (("侧面",), "profile"),
+        (("背影",), "from behind"),
+        (("竖屏", "竖构图"), "vertical, portrait orientation"),
+    ],
+    "lighting": [
+        (("柔光", "柔和光"), "soft lighting"),
+        (("逆光", "轮廓光"), "backlighting, rim light"),
+        (("晨光", "清晨", "日出"), "morning light, sunrise"),
+        (("夕阳", "黄昏"), "sunset, golden hour"),
+        (("霓虹",), "neon lights"),
+        (("月光",), "moonlight"),
+        (("影棚", "棚拍"), "studio lighting"),
+    ],
+}
+_ASSIST_TAG_ORDER = ("subject", "expression", "outfit", "action", "scene",
+                     "composition", "lighting")
+
+# Wan / H3 共用的动作短语映射（中文 → 英文动作描述）
+_ASSIST_MOTION = [
+    (("呼吸", "起伏"), "subtle breathing, gentle chest rise and fall"),
+    (("头发", "发丝", "飘动"), "gentle hair swaying in a light breeze"),
+    (("眨眼",), "natural slow blinking"),
+    (("微笑", "笑容"), "a soft smile gradually forming"),
+    (("转身", "回眸", "回头"), "slowly turning the head to look back"),
+    (("挥手", "招手"), "waving one hand gently"),
+    (("裙摆", "衣摆"), "skirt hem fluttering softly"),
+    (("波浪", "海浪", "水面"), "slow rolling waves on the water surface"),
+    (("云", "云层"), "clouds drifting slowly across the sky"),
+    (("雨", "雨滴"), "rain falling steadily, small splashes"),
+    (("雪", "雪花"), "snowflakes drifting down slowly"),
+    (("樱花", "花瓣", "落叶"), "petals falling and swirling gently"),
+    (("火焰", "烛光"), "flame flickering softly"),
+    (("跳舞", "舞蹈"), "rhythmic dancing with smooth body flow"),
+    (("走路", "行走", "奔跑"), "steady walking motion with natural weight shift"),
+]
+_ASSIST_CAMERA = [
+    (("推镜", "推进", "拉近"), "slow gentle camera push-in"),
+    (("拉远", "拉镜"), "slow gentle camera pull-back"),
+    (("环绕", "旋转镜头"), "slow orbiting camera around the subject"),
+    (("平移", "横移"), "slow lateral camera pan"),
+    (("静止", "固定镜头", "锁定"), "locked static camera"),
+]
+# H3 声音映射（中文 → 中文声音描述，写入 overall_soundscape 语境）
+_ASSIST_SOUND = [
+    (("雨",), "细密的雨声与轻微雨滴溅落声"),
+    (("风",), "柔和的风声与衣物随风摩擦声"),
+    (("海浪", "海边", "波浪"), "缓慢的海浪拍岸声"),
+    (("呼吸",), "细腻平稳的呼吸声"),
+    (("心跳",), "清晰而克制的心跳声"),
+    (("脚步",), "轻缓的脚步声"),
+    (("森林", "鸟"), "林间环境音与远处鸟鸣"),
+    (("城市", "街道"), "远处城市环境底噪"),
+    (("室内", "房间"), "安静室内环境音"),
+    (("衣物", "摩擦", "裙摆"), "细微的衣物摩擦声"),
+]
+_ASSIST_SPEECH_KEYS = ("说话", "讲话", "台词", "对白", "口型", "说出", "念出")
+_ASSIST_MUSIC_KEYS = ("音乐", "配乐", "bgm", "钢琴", "旋律")
+
+
+def _assist_match(text, table):
+    """按声明顺序做确定性关键词命中；返回去重后的短语列表。"""
+    hits, seen = [], set()
+    for keys, phrase in table:
+        if any(k in text for k in keys) and phrase not in seen:
+            seen.add(phrase)
+            hits.append(phrase)
+    return hits
+
+
+def _assist_character_triggers(text):
+    """角色触发词只来自项目真实预设配置（/api/presets）且用户点名时才加入。"""
+    low = text.lower()
+    out = []
+    try:
+        for p in presets():
+            names = [p.get("id", ""), p.get("label", "")]
+            if not any(n and n.lower() in low for n in names):
+                continue
+            m = re.search(r"[A-Za-z0-9_]+ \\\(creator:[A-Za-z0-9_]+\\\)",
+                          p.get("positive", ""))
+            if m and m.group(0) not in out:
+                out.append(m.group(0))
+    except Exception:
+        pass
+    return out
+
+
+def _assist_tags_by_category(text):
+    cats = {}
+    for cat in _ASSIST_TAG_ORDER:
+        hits = _assist_match(text, _ASSIST_TAGS[cat])
+        if hits:
+            cats[cat] = hits
+    return cats
+
+
+def _assist_skill_sdxl_t2i(text, ctx):
+    """A. Danbooru 动漫标签 Skill：质量 → 角色触发 → 主体/动作/服饰/场景/构图/光照。"""
+    cats = _assist_tags_by_category(text)
+    parts = ["masterpiece", "best quality", "absurdres", "2.5d style",
+             "semi-realistic anime"]
+    triggers = _assist_character_triggers(text)
+    parts += triggers
+    if "subject" not in cats:
+        parts += ["1girl", "solo"]          # 与既有 DEFAULT_POS 主体基线一致
+    for cat in _ASSIST_TAG_ORDER:
+        parts += cats.get(cat, [])
+    if "lighting" not in cats:
+        parts += ["soft lighting", "rim light"]
+    if "composition" not in cats:
+        parts += ["upper body", "looking at viewer"]
+    parts += ["detailed eyes", "depth of field"]
+    # 去重保序
+    seen, pos = set(), []
+    for t in parts:
+        for piece in t.split(", "):
+            if piece not in seen:
+                seen.add(piece)
+                pos.append(piece)
+    notes = "离线 Danbooru 标签模板：按主体/表情/服饰/动作/场景/构图/光照组织。"
+    if triggers:
+        notes += "角色触发词来自项目预设且用户已点名。"
+    else:
+        notes += "未点名任何已配置角色，未添加角色触发词。"
+    if not cats:
+        notes += "意图未命中关键词映射，使用默认主体与光照基线。"
+    return {"positive_prompt": ", ".join(pos), "negative_prompt": DEFAULT_NEG,
+            "notes": notes}
+
+
+def _assist_skill_sdxl_i2i(text, ctx):
+    """B. 重绘 Skill：local 只聚焦目标元素，global 允许整体调整；不改生成参数。"""
+    scope = ctx.get("edit_scope") or "global"
+    cats = _assist_tags_by_category(text)
+    parts = ["masterpiece", "best quality", "absurdres", "2.5d style",
+             "semi-realistic anime"]
+    triggers = _assist_character_triggers(text)
+    parts += triggers
+    for cat in _ASSIST_TAG_ORDER:
+        parts += cats.get(cat, [])
+    if scope == "local":
+        parts += ["detailed eyes", "soft lighting"]
+        notes = ("局部改动策略：提示词只聚焦本次要修改的目标元素，"
+                 "其余画面依赖低 denoise 与原图保持一致。"
+                 "这是提示词表达策略，不是像素级遮罩 Inpainting；"
+                 "本接口不会修改 denoise 等任何 SDXL 生成参数。")
+    else:
+        if "lighting" not in cats:
+            parts += ["soft lighting", "rim light"]
+        parts += ["detailed eyes", "depth of field"]
+        notes = ("整体调整策略：允许更大范围重绘，仍保留角色身份特征。"
+                 "这是提示词表达策略，不是像素级遮罩 Inpainting；"
+                 "本接口不会修改 denoise 等任何 SDXL 生成参数。")
+    if not cats:
+        notes += "意图未命中关键词映射，仅输出质量基线，请人工补充目标描述。"
+    seen, pos = set(), []
+    for t in parts:
+        for piece in t.split(", "):
+            if piece not in seen:
+                seen.add(piece)
+                pos.append(piece)
+    return {"positive_prompt": ", ".join(pos), "negative_prompt": DEFAULT_NEG,
+            "notes": notes, "edit_scope": scope}
+
+
+def _assist_skill_qwen_edit(text, ctx):
+    """C. 自然语言指令 Skill：目标修改 → 期望效果 → 必须保留 → 无关约束。"""
+    intent = text.strip().rstrip("。.")
+    keep = "人物身份、发型、服装、整体画风与画面构图"
+    instr = (f"将画面按以下意图修改：{intent}。"
+             f"期望效果：修改自然、与原作光影和质感融合，不露出编辑痕迹。"
+             f"必须保留：{keep}尽可能完全一致。"
+             f"其他约束：不要改变与本次修改无关的任何细节，"
+             f"不要新增人物或物体，不要改变画面长宽比。")
+    return {"edit_instruction": instr,
+            "notes": "Qwen 自然语言指令四段式：目标/效果/保留/约束。"
+                     "不使用 SDXL 负面提示词与 denoise 参数。"}
+
+
+def _assist_motion_phrases(text):
+    return _assist_match(text, _ASSIST_MOTION)
+
+
+def _assist_camera_phrase(text):
+    hits = _assist_match(text, _ASSIST_CAMERA)
+    return hits[0] if hits else "locked static camera"
+
+
+def _assist_skill_wan_loop(text, ctx):
+    """D. 无缝循环视频 Skill：动作幅度/节奏 + 首尾一致 + 无接缝。"""
+    motions = _assist_motion_phrases(text)
+    cam = _assist_camera_phrase(text)
+    if motions:
+        body = ", ".join(motions)
+        notes = "离线循环模板：动作来自意图关键词映射。"
+    else:
+        body = ("smooth rhythmic motion, subtle breathing, gentle hair swaying, "
+                "blinking eyes, soft body bounce")
+        notes = "意图未命中动作关键词，使用默认循环动作基线（DEFAULT_MOTION）。"
+    vp = (f"{body}, gentle and limited motion amplitude, steady looping rhythm, "
+          f"{cam}, consistent character face and outfit, "
+          f"first and last frames in identical state, seamless loop, "
+          f"no scene cuts, no abrupt transitions, high quality anime animation")
+    notes += "强调首尾状态一致与循环接缝平滑；摄像机默认锁定，除非意图点名运镜。"
+    return {"video_prompt": vp, "notes": notes}
+
+
+def _assist_skill_h3_audio(text, ctx):
+    """E. 竖屏原声视频 Skill：画面 + 原生声音；不无故加音乐/旁白/角色。"""
+    motions = _assist_motion_phrases(text)
+    cam = _assist_camera_phrase(text)
+    speech = any(k in text for k in _ASSIST_SPEECH_KEYS)
+    low = text.lower()
+    music = any(k in low for k in _ASSIST_MUSIC_KEYS)
+    # 显式否定优先：用户写「无背景音乐/无配乐/no music」时绝不加配乐
+    no_music = any(k in low for k in NO_MUSIC_KEYS)
+    if no_music:
+        music = False
+    body = ", ".join(motions) if motions else (
+        "subtle breathing, gentle hair swaying, natural small body movements")
+    vp = (f"vertical 9:16 portrait framing, {body}, {cam}, "
+          f"consistent character identity and outfit, natural physical motion, "
+          f"no scene cuts, no extra characters")
+    if speech:
+        vp += ", clear lip sync matching the spoken line"
+    sounds = _assist_match(text, _ASSIST_SOUND)
+    if not sounds:
+        sounds = ["安静室内环境音", "细微的衣物摩擦声与柔和呼吸声"]
+    ap = "、".join(sounds)
+    if speech:
+        ap += "，人物按意图开口说话，口型与语音内容一致"
+    if music:
+        ap += "，按用户要求加入轻柔配乐"
+        notes_music = "用户明确要求音乐，已加入配乐描述。"
+    else:
+        ap += "，无背景音乐，无旁白"
+        notes_music = ("用户显式排除背景音乐，已遵从未加入。" if no_music
+                       else "未要求音乐/旁白，已显式排除。")
+    notes = ("竖屏原声模板：画面强调竖构图与物理动态；声音只含环境音/物理音效。"
+             + notes_music)
+    if not motions:
+        notes += "动作未命中关键词，使用默认微动作基线。"
+    return {"video_prompt": vp, "audio_prompt": ap, "notes": notes}
+
+
+def _assist_skill_animate(text, ctx):
+    """F. 动作迁移 Skill：外观一致 + 动作来自驱动视频 + 关节/物理连续性。"""
+    cats = _assist_tags_by_category(text)
+    appearance = []
+    for cat in ("subject", "outfit", "scene"):
+        appearance += cats.get(cat, [])
+    app_txt = ", ".join(appearance) if appearance else (
+        "the same character as in the reference image")
+    vp = (f"{app_txt}, character appearance strictly consistent with the reference image, "
+          f"motion transferred from the driving video, natural joint continuity, "
+          f"believable weight shift and inertia, stable locked camera, "
+          f"no extra limbs, no unrelated movement, high quality anime animation")
+    notes = ("动作迁移模板：动作完全由驱动视频决定，提示词只描述参考图人物与背景外观，"
+             "不新编动作；不改变 crop_x 等任何 Animate 工作流参数。")
+    return {"video_prompt": vp, "notes": notes}
+
+
+_ASSIST_SKILLS = {
+    "sdxl_t2i": _assist_skill_sdxl_t2i,
+    "sdxl_i2i": _assist_skill_sdxl_i2i,
+    "qwen_edit": _assist_skill_qwen_edit,
+    "wan_loop": _assist_skill_wan_loop,
+    "h3_audio": _assist_skill_h3_audio,
+    "animate": _assist_skill_animate,
+}
+# 各工作流响应中必须非空的字段（外部 LLM 结果也按此校验）
+_ASSIST_REQUIRED = {
+    "sdxl_t2i": ("positive_prompt", "negative_prompt"),
+    "sdxl_i2i": ("positive_prompt", "negative_prompt"),
+    "qwen_edit": ("edit_instruction",),
+    "wan_loop": ("video_prompt",),
+    "h3_audio": ("video_prompt", "audio_prompt"),
+    "animate": ("video_prompt",),
+}
+_ASSIST_FIELDS = ("positive_prompt", "negative_prompt", "edit_instruction",
+                  "video_prompt", "audio_prompt")
+
+
+def _assist_offline(wf, text, ctx):
+    out = {"workflow_type": wf, "provider": "offline", "fallback": True}
+    for f in _ASSIST_FIELDS:
+        out[f] = None
+    out.update(_ASSIST_SKILLS[wf](text, ctx))
+    return out
+
+
+def _assist_b2_idle():
+    """只读确认 B2 空闲：无执行占用且无活动任务。读不到一律视为非空闲。"""
+    if STORE is None:
+        return False
+    try:
+        if STORE.exec_owner():
+            return False
+        rows = STORE.list_tasks(limit=200)
+        return not any(t.status in ACTIVE_STATES for t in rows)
+    except Exception:
+        return False
+
+
+def _assist_llm_system_prompt(wf):
+    rules = {
+        "sdxl_t2i": ("生成 Danbooru 风格动漫标签：positive_prompt 按质量/主体/动作/服饰/"
+                     "场景/构图/光照组织，negative_prompt 用规范负面标签。"
+                     "角色触发词只能来自用户输入，不得编造。"),
+        "sdxl_i2i": ("生成重绘提示词 positive_prompt/negative_prompt（Danbooru 标签）。"
+                     "edit_scope=local 时只聚焦目标元素、其余尽量不变；"
+                     "global 时允许整体调整。不得修改任何生成参数。"),
+        "qwen_edit": ("生成中文自然语言编辑指令 edit_instruction，四段结构："
+                      "目标修改/期望效果/必须保留（人物身份、发型、服装、画风、构图）/"
+                      "无关部分约束。不得混入 SDXL 负面提示词或 denoise。"),
+        "wan_loop": ("生成英文 video_prompt：主要动作、幅度、循环节奏、摄像机运动、"
+                     "首尾状态一致、无场景跳变、循环接缝平滑。"),
+        "h3_audio": ("生成英文 video_prompt（竖屏构图、人物与环境动作、镜头运动）"
+                     "与中文 audio_prompt（原生环境音/物理音效）。"
+                     "只有用户明确要求讲话才写口型与语音；不得无故加音乐、旁白或额外角色。"),
+        "animate": ("生成英文 video_prompt：只描述参考图人物与背景外观，动作由驱动视频决定；"
+                    "强调关节连续性、重心惯性、镜头稳定、外观一致、无多余肢体。"),
+    }
+    return ("你是 AI Studio 的提示词助手。工作流：" + wf + "。" + rules[wf] +
+            " 只输出一个 JSON 对象，字段为该工作流适用字段（字符串），不要输出其他文字。")
+
+
+def _assist_parse_llm_json(content, wf):
+    s = (content or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        data = json.loads(s)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for f in _ASSIST_REQUIRED[wf]:
+        v = data.get(f)
+        if not isinstance(v, str) or not v.strip():
+            return None
+        out[f] = v.strip()
+    return out
+
+
+def _assist_call_openai(wf, text, scope):
+    base = os.environ.get("AI_STUDIO_LLM_BASE_URL", "").rstrip("/")
+    key = os.environ.get("AI_STUDIO_LLM_API_KEY", "")
+    model = os.environ.get("AI_STUDIO_LLM_MODEL", "")
+    if not base or not model:
+        return None
+    user = text if not scope else f"{text}\nedit_scope={scope}"
+    payload = {"model": model, "temperature": 0.4,
+               "messages": [{"role": "system", "content": _assist_llm_system_prompt(wf)},
+                            {"role": "user", "content": user}]}
+    req = urllib.request.Request(
+        base + "/chat/completions", data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 **({"Authorization": "Bearer " + key} if key else {})})
+    with urllib.request.urlopen(req, timeout=ASSIST_HTTP_TIMEOUT) as r:
+        data = json.loads(r.read())
+    content = data["choices"][0]["message"]["content"]
+    return _assist_parse_llm_json(content, wf)
+
+
+def _assist_call_ollama(wf, text, scope):
+    # CPU-only 硬闸门：只有运维显式确认（环境变量=1）才允许调用；否则一律不调用。
+    if os.environ.get("AI_STUDIO_OLLAMA_CPU_ONLY", "") != "1":
+        return None
+    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    model = os.environ.get("AI_STUDIO_OLLAMA_MODEL", "")
+    if not model:
+        return None
+    user = text if not scope else f"{text}\nedit_scope={scope}"
+    payload = {"model": model, "stream": False,
+               "options": {"num_gpu": 0, "temperature": 0.4},
+               "messages": [{"role": "system", "content": _assist_llm_system_prompt(wf)},
+                            {"role": "user", "content": user}]}
+    req = urllib.request.Request(
+        host + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=ASSIST_HTTP_TIMEOUT) as r:
+        data = json.loads(r.read())
+    content = (data.get("message") or {}).get("content")
+    return _assist_parse_llm_json(content, wf)
+
+
+class PromptAssistReq(BaseModel):
+    workflow_type: str = ""
+    user_input: str = ""
+    ref_image: str | None = None
+    edit_scope: str | None = None
+    provider: str = "auto"
+
+
+@app.post("/api/prompt/assist")
+def prompt_assist(req: PromptAssistReq):
+    """Skill 提示词助手：只生成结构化提示词文本。不入队、不触 GPU、不写任何文件。"""
+    wf = (req.workflow_type or "").strip()
+    if wf not in ASSIST_WORKFLOWS:
+        raise HTTPException(400, {"reason": "assist_bad_workflow",
+                                  "detail": "workflow_type 必须是 " + "/".join(ASSIST_WORKFLOWS)})
+    text = (req.user_input or "").strip()
+    if not text:
+        raise HTTPException(400, {"reason": "assist_empty_input", "detail": "user_input 不能为空"})
+    if len(text) > ASSIST_MAX_INPUT:
+        raise HTTPException(400, {"reason": "assist_input_too_long",
+                                  "detail": f"user_input 超长（上限 {ASSIST_MAX_INPUT} 字符）"})
+    provider = (req.provider or "auto").strip()
+    if provider not in ASSIST_PROVIDERS:
+        raise HTTPException(400, {"reason": "assist_bad_provider",
+                                  "detail": "provider 必须是 " + "/".join(ASSIST_PROVIDERS)})
+    scope = None
+    if req.edit_scope is not None:
+        if wf != "sdxl_i2i":
+            raise HTTPException(400, {"reason": "assist_bad_scope",
+                                      "detail": "edit_scope 仅适用于 sdxl_i2i"})
+        scope = req.edit_scope.strip()
+        if scope not in ("local", "global"):
+            raise HTTPException(400, {"reason": "assist_bad_scope",
+                                      "detail": "edit_scope 必须是 local/global"})
+    # 参考图：只做项目既有安全路径校验（与 Qwen 原图同一套边界），绝不上传外部
+    ref_rel = None
+    if req.ref_image is not None and str(req.ref_image).strip():
+        ref_rel = str(req.ref_image).strip()
+        if len(ref_rel) > ASSIST_MAX_REF:
+            raise HTTPException(400, {"reason": "assist_ref_too_long", "detail": "ref_image 超长"})
+        _qwen_input_image(ref_rel)      # 越界/不存在/类型不符 → 400/404，先于任何生成
+
+    ctx = {"edit_scope": scope or "global", "ref_image": ref_rel}
+    result = _assist_offline(wf, text, ctx)
+    result["ref_image"] = ref_rel
+
+    if provider != "offline":
+        idle = _assist_b2_idle()
+        tried = []
+        order = ([provider] if provider in ("openai", "ollama")
+                 else ["openai", "ollama"])
+        for name in order:
+            if not idle:
+                result["notes"] += " B2 非空闲或状态不明，外部 LLM 未调用，离线模板接管。"
+                break
+            try:
+                fn = _assist_call_openai if name == "openai" else _assist_call_ollama
+                got = fn(wf, text, scope)   # 只传意图文本，不传图片/路径
+                if got:
+                    for f in _ASSIST_FIELDS:
+                        result[f] = got.get(f)
+                    result["provider"] = name
+                    result["fallback"] = False
+                    result["notes"] = f"外部文本 LLM（{name}）生成；B2 空闲前置已确认。"
+                    break
+                tried.append(name)
+            except Exception:
+                tried.append(name)
+        else:
+            if tried:
+                result["notes"] += " 外部 LLM 未配置/失败，离线模板接管。"
+    return result
+
+
 class RevealReq(BaseModel):
     name: str
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AI Studio v3 · 多范式视频工作站</title>
+<title>AI Studio · Lanes & Grid 创作工作台</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <style>
   html,body{background:#0b0d12;color:#e6e8ee;font-family:ui-sans-serif,system-ui,"Segoe UI","Microsoft YaHei",sans-serif}
@@ -19,83 +19,155 @@
   .tab.off{opacity:.35;cursor:not-allowed}
   ::-webkit-scrollbar{width:10px;height:10px}
   ::-webkit-scrollbar-thumb{background:#2a3242;border-radius:8px}
+  /* ---- B4-UI：Lanes & Grid 统一列结构（图像区与视频区共用同一套列宽）---- */
+  .lane-grid{display:grid;grid-template-columns:148px 190px minmax(320px,1.5fr) minmax(230px,1fr) 170px minmax(250px,1.1fr);gap:0}
+  .lane{border:1px solid #232a37;border-radius:12px;background:#12161f;margin-bottom:10px;overflow:hidden}
+  .lane-cell{padding:12px;border-right:1px solid #1c2230;min-width:0}
+  .lane-cell:last-child{border-right:none}
+  .lane-head{font-size:11px;color:#64748b;padding:6px 12px;border-right:1px solid #1c2230}
+  .lane-head:last-child{border-right:none}
+  .workbench{overflow-x:auto}
+  .workbench-inner{min-width:1280px}
+  .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:11px}
+  .chip{padding:2px 8px;border-radius:999px;background:#1e2533;border:1px solid #2a3242;font-size:10px;color:#94a3b8;cursor:pointer}
+  .chip:hover{background:#2a3242;color:#e2e8f0}
+  .relay-btn{padding:3px 6px;border-radius:6px;font-size:10px;background:#1e2533;border:1px solid #2a3242;color:#a5b4fc;cursor:pointer}
+  .relay-btn:hover{background:#2a3242}
+  #toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#1e293b;border:1px solid #334155;color:#e2e8f0;padding:8px 18px;border-radius:10px;font-size:12px;z-index:99;opacity:0;pointer-events:none;transition:opacity .3s}
+  #toast.show{opacity:1}
 </style>
 </head>
 <body class="min-h-screen">
-<div class="max-w-[1500px] mx-auto px-5 py-5">
 
-  <header class="flex items-center justify-between mb-5">
-    <div>
-      <h1 class="text-xl font-semibold tracking-wide">AI Studio <span class="text-slate-500 text-sm font-normal">v3 · 多范式视频工作站</span></h1>
-      <p class="text-xs text-slate-500 mt-1">抽卡 → 文生 / 图生 / 首尾帧 / 主体参考 · 复用本地模型，零下载</p>
-    </div>
+<!-- ===== 顶部常驻全局状态栏（B2 状态只读自 /api/tasks，绝不修改队列）===== -->
+<header class="sticky top-0 z-40 bg-[#0b0d12]/95 backdrop-blur border-b border-[#232a37] px-5 py-3">
+  <div class="max-w-[1500px] mx-auto flex items-center justify-between gap-3 flex-wrap">
     <div class="flex items-center gap-3">
+      <h1 class="text-lg font-semibold tracking-wide">AI Studio</h1>
+      <span class="text-xs text-slate-500">Lanes & Grid 创作工作台</span>
+    </div>
+    <div class="flex items-center gap-3 flex-wrap">
+      <span id="b2State" class="badge bg-slate-800 text-slate-400 cursor-pointer" title="点击定位当前活动跑道" onclick="gotoActiveLane()">B2 队列：读取中…</span>
+      <span class="text-xs text-slate-400">运行 <b id="b2Running" class="text-indigo-300">0</b></span>
+      <span class="text-xs text-slate-400">排队 <b id="b2Queued" class="text-amber-300">0</b></span>
       <span id="pill" class="px-3 py-1 rounded-full text-xs bg-slate-800 text-slate-400">空闲</span>
+      <button onclick="gotoGallery()" class="px-3 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700">历史画廊</button>
       <button onclick="reveal('')" class="px-3 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700">打开输出目录</button>
     </div>
-  </header>
+  </div>
+</header>
 
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+<div class="max-w-[1500px] mx-auto px-5 py-5 workbench">
+<div class="workbench-inner">
 
-    <!-- 左：关键帧 -->
-    <section class="card p-5">
-      <div class="flex items-center justify-between mb-4">
-        <h2 class="font-medium">① 关键帧抽卡 <span class="text-xs text-slate-500">Workflow A</span></h2>
-        <span class="text-xs text-slate-500">480×832 · FaceDetailer</span>
+  <!-- ================= 分区一：图像创作跑道 ================= -->
+  <section class="mb-6" id="imageSection">
+    <div class="flex items-center gap-2 mb-2">
+      <h2 class="font-medium text-sm text-indigo-300">分区一 · 图像创作跑道</h2>
+      <span class="text-[11px] text-slate-500">SDXL 关键帧抽卡 / SDXL 角色重绘 / Qwen2.1 自然语言改图</span>
+    </div>
+    <div class="lane-grid mb-1">
+      <div class="lane-head">Workflow</div><div class="lane-head">Engine</div><div class="lane-head">Inputs</div>
+      <div class="lane-head">Params</div><div class="lane-head">Status</div><div class="lane-head">Output</div>
+    </div>
+
+    <!-- Lane 1：SDXL 关键帧抽卡（T2I）-->
+    <div class="lane lane-grid" id="lane-t2i" data-lane="t2i">
+      <div class="lane-cell">
+        <div class="text-sm font-medium">关键帧抽卡</div>
+        <div class="text-[10px] text-slate-500 mt-1">SDXL T2I · Workflow A</div>
+        <div class="text-[10px] text-slate-600 mt-1">480×832 · FaceDetailer</div>
       </div>
-
-      <div class="flex items-center justify-between mb-1">
-        <label class="text-xs text-slate-400">角色 LoRA</label>
-        <select id="preset" class="text-[11px] rounded px-1 py-0.5" onchange="applyPreset()">
+      <div class="lane-cell">
+        <div class="text-[11px] text-slate-400 mb-1">SDXL · Illustrious</div>
+        <label class="text-[10px] text-slate-500 block mb-1">角色预设（Checkpoint）</label>
+        <select id="preset" class="w-full text-[11px] rounded px-1 py-0.5" onchange="applyPreset()">
           <option value="">套用预设…</option>
         </select>
+        <p class="text-[10px] text-slate-600 mt-2">预设同时决定 Checkpoint 与 LoRA；重绘跑道沿用同一 Checkpoint。</p>
       </div>
-      <select id="lora" class="w-full rounded-lg px-3 py-2 text-sm mb-3"></select>
-
-      <div class="flex items-center gap-3 mb-3">
-        <span class="text-xs text-slate-400 w-16">强度</span>
-        <input id="strength" type="range" min="0" max="1.2" step="0.05" value="0.85" class="flex-1" oninput="sv.textContent=this.value" />
-        <span id="sv" class="text-xs text-slate-300 w-8 text-right">0.85</span>
-      </div>
-
-      <label class="block text-xs text-slate-400 mb-1">正向提示词</label>
-      <textarea id="pos" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mb-3"></textarea>
-
-      <details class="mb-3">
-        <summary class="text-xs text-slate-400 cursor-pointer select-none">负向提示词</summary>
-        <textarea id="neg" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mt-2"></textarea>
-      </details>
-
-      <div class="grid grid-cols-3 gap-3 mb-4">
-        <div>
-          <label class="block text-xs text-slate-400 mb-1">张数</label>
-          <div class="flex gap-1" id="batchBox">
-            <button data-b="1" class="bt flex-1 py-1.5 rounded-lg text-xs bg-indigo-600">1</button>
-            <button data-b="4" class="bt flex-1 py-1.5 rounded-lg text-xs bg-slate-800">4</button>
-            <button data-b="8" class="bt flex-1 py-1.5 rounded-lg text-xs bg-slate-800">8</button>
+      <div class="lane-cell">
+        <label class="block text-xs text-slate-400 mb-1">正向提示词</label>
+        <textarea id="pos" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mb-2"></textarea>
+        <details class="mb-2">
+          <summary class="text-xs text-slate-400 cursor-pointer select-none">负向提示词</summary>
+          <textarea id="neg" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mt-2"></textarea>
+        </details>
+        <div class="assist p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]" id="assist_sdxl_t2i">
+          <div class="flex gap-1 mb-1">
+            <input id="assistIntent_sdxl_t2i" class="flex-1 min-w-0 rounded px-2 py-1 text-[11px]" placeholder="一句话意图，如：银发精灵少女 庭院微笑" />
+            <button id="assistBtn_sdxl_t2i" onclick="assistGen('sdxl_t2i')" class="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] shrink-0">✨ 生成提示词</button>
           </div>
-        </div>
-        <div>
-          <label class="block text-xs text-slate-400 mb-1">步数 / CFG</label>
-          <div class="flex gap-1">
-            <input id="steps" type="number" value="28" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
-            <input id="cfg" type="number" step="0.1" value="5.5" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+          <div class="flex flex-wrap gap-1 mb-1">
+            <button class="chip" onclick="assistChip('sdxl_t2i','银发精灵少女 庭院微笑 柔光 半身')">银发精灵·庭院微笑</button>
+            <button class="chip" onclick="assistChip('sdxl_t2i','黑长发 水手服 樱花 逆光')">黑发·樱花逆光</button>
+            <button class="chip" onclick="assistChip('sdxl_t2i','粉发双马尾 舞台 霓虹 特写')">粉发·舞台霓虹</button>
           </div>
-        </div>
-        <div>
-          <label class="block text-xs text-slate-400 mb-1">种子</label>
-          <input id="seedA" type="number" placeholder="随机" class="w-full rounded-lg px-2 py-1.5 text-xs" />
+          <div id="assistPrev_sdxl_t2i" class="hidden">
+            <pre id="assistPrevText_sdxl_t2i" class="text-[10px] text-slate-300 whitespace-pre-wrap max-h-28 overflow-y-auto bg-[#0b0d12] rounded p-2 mb-1"></pre>
+            <div class="flex gap-1">
+              <button id="assistApply_sdxl_t2i" onclick="assistApply('sdxl_t2i')" class="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-[10px]">应用 / 替换</button>
+              <button id="assistUndo_sdxl_t2i" onclick="assistUndo('sdxl_t2i')" class="hidden px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[10px]">撤销</button>
+              <button onclick="assistClose('sdxl_t2i')" class="px-2 py-1 rounded bg-slate-800 text-[10px]">收起</button>
+            </div>
+          </div>
+          <div id="assistMsg_sdxl_t2i" class="text-[10px] text-slate-500 mt-1"></div>
         </div>
       </div>
-
-      <button id="btnA" onclick="genKeyframes()" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium">开始抽卡</button>
-
-      <div class="mt-3 p-3 rounded-xl bg-[#0f131b] border border-[#2a3242]">
-        <div class="flex items-center justify-between mb-2">
-          <span class="text-xs text-slate-300 font-medium">图生图微调（Img2Img）</span>
-          <span class="text-[10px] text-slate-500">SDXL 同底模 · Workflow A</span>
+      <div class="lane-cell">
+        <label class="text-xs text-slate-400 block mb-1">角色 LoRA</label>
+        <select id="lora" class="w-full rounded-lg px-2 py-1.5 text-xs mb-2"></select>
+        <div class="flex items-center gap-2 mb-2">
+          <span class="text-[10px] text-slate-400 w-8">强度</span>
+          <input id="strength" type="range" min="0" max="1.2" step="0.05" value="0.85" class="flex-1" oninput="sv.textContent=this.value" />
+          <span id="sv" class="text-xs text-slate-300 w-8 text-right">0.85</span>
         </div>
-        <div class="flex gap-3">
+        <label class="block text-xs text-slate-400 mb-1">张数</label>
+        <div class="flex gap-1 mb-2" id="batchBox">
+          <button data-b="1" class="bt flex-1 py-1.5 rounded-lg text-xs bg-indigo-600">1</button>
+          <button data-b="4" class="bt flex-1 py-1.5 rounded-lg text-xs bg-slate-800">4</button>
+          <button data-b="8" class="bt flex-1 py-1.5 rounded-lg text-xs bg-slate-800">8</button>
+        </div>
+        <label class="block text-xs text-slate-400 mb-1">步数 / CFG</label>
+        <div class="flex gap-1 mb-2">
+          <input id="steps" type="number" value="28" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+          <input id="cfg" type="number" step="0.1" value="5.5" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+        </div>
+        <label class="block text-xs text-slate-400 mb-1">种子</label>
+        <input id="seedA" type="number" placeholder="随机" class="w-full rounded-lg px-2 py-1.5 text-xs" />
+      </div>
+      <div class="lane-cell">
+        <span id="t2iStatus" class="badge bg-slate-800 text-slate-400 cursor-pointer" onclick="gotoLane('t2i')">空闲</span>
+        <div id="t2iStage" class="text-[11px] text-slate-400 mt-2">—</div>
+        <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2"><div id="t2iBar" class="bar h-full" style="width:0%"></div></div>
+        <div id="t2iTask" class="text-[10px] text-slate-600 mt-2 break-all"></div>
+      </div>
+      <div class="lane-cell">
+        <button id="btnA" onclick="genKeyframes()" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium">开始抽卡</button>
+        <div id="t2iOut" class="mt-2"></div>
+      </div>
+    </div>
+
+    <!-- Lane 2：SDXL 角色重绘（Img2Img）-->
+    <div class="lane lane-grid" id="lane-i2i" data-lane="i2i">
+      <div class="lane-cell">
+        <div class="text-sm font-medium">角色重绘</div>
+        <div class="text-[10px] text-slate-500 mt-1">SDXL Img2Img · B4-1</div>
+        <div class="text-[10px] text-slate-600 mt-1">同底模同 LoRA · denoise 可调</div>
+      </div>
+      <div class="lane-cell">
+        <div class="text-[11px] text-slate-400 mb-1">SDXL · 同 WF_A 底模</div>
+        <label class="text-[10px] text-slate-500 block mb-1">LoRA（独立于抽卡跑道）</label>
+        <select id="i2iLora" class="w-full rounded-lg px-2 py-1.5 text-xs mb-2"></select>
+        <div class="flex items-center gap-2">
+          <span class="text-[10px] text-slate-400 w-8">强度</span>
+          <input id="i2iStrength" type="range" min="0" max="1.2" step="0.05" value="0.85" class="flex-1" oninput="i2iSv.textContent=this.value" />
+          <span id="i2iSv" class="text-xs text-slate-300 w-8 text-right">0.85</span>
+        </div>
+        <p class="text-[10px] text-slate-600 mt-2">Checkpoint 沿用图像区预设；结果写入关键帧图库，不覆盖原图。</p>
+      </div>
+      <div class="lane-cell">
+        <div class="flex gap-3 mb-2">
           <div class="w-20 shrink-0">
             <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="refSlot">
               <img id="imgRef" class="w-full h-full object-cover hidden" alt="参考原图" />
@@ -103,97 +175,410 @@
             </div>
           </div>
           <div class="flex-1 min-w-0">
-            <div class="flex items-center justify-between mb-1">
-              <span class="text-[11px] text-slate-400">重绘幅度 denoise</span>
-              <span id="dnVal" class="text-[11px] text-indigo-300 tabular-nums">0.45</span>
+            <label class="block text-xs text-slate-400 mb-1">重绘正向提示词</label>
+            <textarea id="i2iPos" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-1"></textarea>
+            <details>
+              <summary class="text-[11px] text-slate-400 cursor-pointer select-none">负向提示词</summary>
+              <textarea id="i2iNeg" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mt-1"></textarea>
+            </details>
+          </div>
+        </div>
+        <div class="assist p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]" id="assist_sdxl_i2i">
+          <div class="flex gap-1 mb-1">
+            <input id="assistIntent_sdxl_i2i" class="flex-1 min-w-0 rounded px-2 py-1 text-[11px]" placeholder="想改什么？如：只把表情改成微笑" />
+            <button id="assistBtn_sdxl_i2i" onclick="assistGen('sdxl_i2i')" class="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] shrink-0">✨ 生成提示词</button>
+          </div>
+          <div class="flex items-center gap-2 mb-1">
+            <span class="text-[10px] text-slate-500">提示策略</span>
+            <select id="assistScope" class="rounded px-1 py-0.5 text-[10px]">
+              <option value="local" selected>局部改动（local）</option>
+              <option value="global">整体调整（global）</option>
+            </select>
+            <span class="text-[9px] text-slate-600">仅提示词策略，非像素遮罩，不改 denoise</span>
+          </div>
+          <div class="flex flex-wrap gap-1 mb-1">
+            <button class="chip" onclick="assistChip('sdxl_i2i','只把表情改成温柔微笑')">只改表情</button>
+            <button class="chip" onclick="assistChip('sdxl_i2i','换成白色丝质吊带短裙')">换白色丝质裙</button>
+            <button class="chip" onclick="assistChip('sdxl_i2i','整体改为黄昏暖光')">整体黄昏暖光</button>
+          </div>
+          <div id="assistPrev_sdxl_i2i" class="hidden">
+            <pre id="assistPrevText_sdxl_i2i" class="text-[10px] text-slate-300 whitespace-pre-wrap max-h-28 overflow-y-auto bg-[#0b0d12] rounded p-2 mb-1"></pre>
+            <div class="flex gap-1">
+              <button id="assistApply_sdxl_i2i" onclick="assistApply('sdxl_i2i')" class="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-[10px]">应用 / 替换</button>
+              <button id="assistUndo_sdxl_i2i" onclick="assistUndo('sdxl_i2i')" class="hidden px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[10px]">撤销</button>
+              <button onclick="assistClose('sdxl_i2i')" class="px-2 py-1 rounded bg-slate-800 text-[10px]">收起</button>
             </div>
-            <input id="denoise" type="range" min="0.15" max="0.85" step="0.05" value="0.45"
-                   class="w-full accent-indigo-500" oninput="dnVal.textContent=(+this.value).toFixed(2)" />
-            <div class="flex items-center justify-between text-[10px] text-slate-600 mt-0.5"><span>0.15 保构图</span><span>0.85 重画</span></div>
-            <button id="btnI2I" onclick="genI2I()" class="mt-2 w-full py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-xs font-medium">开始改图</button>
+          </div>
+          <div id="assistMsg_sdxl_i2i" class="text-[10px] text-slate-500 mt-1"></div>
+        </div>
+      </div>
+      <div class="lane-cell">
+        <div class="flex items-center justify-between mb-1">
+          <span class="text-[11px] text-slate-400">重绘幅度 denoise</span>
+          <span id="dnVal" class="text-[11px] text-indigo-300 tabular-nums">0.45</span>
+        </div>
+        <input id="denoise" type="range" min="0.15" max="0.85" step="0.05" value="0.45"
+               class="w-full accent-indigo-500" oninput="dnVal.textContent=(+this.value).toFixed(2)" />
+        <div class="flex items-center justify-between text-[10px] text-slate-600 mt-0.5 mb-2"><span>0.15 保构图</span><span>0.85 重画</span></div>
+        <label class="block text-xs text-slate-400 mb-1">步数 / CFG</label>
+        <div class="flex gap-1 mb-2">
+          <input id="i2iSteps" type="number" value="8" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+          <input id="i2iCfg" type="number" step="0.1" value="5.5" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+        </div>
+        <label class="block text-xs text-slate-400 mb-1">种子</label>
+        <input id="i2iSeed" type="number" placeholder="随机" class="w-full rounded-lg px-2 py-1.5 text-xs" />
+      </div>
+      <div class="lane-cell">
+        <span id="i2iStatus" class="badge bg-slate-800 text-slate-400 cursor-pointer" onclick="gotoLane('i2i')">空闲</span>
+        <div id="i2iStage" class="text-[11px] text-slate-400 mt-2">—</div>
+        <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2"><div id="i2iBar" class="bar h-full" style="width:0%"></div></div>
+        <div id="i2iTask" class="text-[10px] text-slate-600 mt-2 break-all"></div>
+      </div>
+      <div class="lane-cell">
+        <button id="btnI2I" onclick="genI2I()" class="w-full py-2.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-sm font-medium">开始改图</button>
+        <div id="i2iOut" class="mt-2"></div>
+      </div>
+    </div>
+
+    <!-- Lane 3：Qwen2.1 自然语言改图（Edit）-->
+    <div class="lane lane-grid" id="qwenPanel" data-lane="qwen">
+      <div class="lane-cell">
+        <div class="text-sm font-medium">自然语言改图</div>
+        <div class="text-[10px] text-slate-500 mt-1">Qwen2.1 Edit · B4-2</div>
+        <div class="text-[10px] text-slate-600 mt-1">独立引擎 · 中文指令</div>
+      </div>
+      <div class="lane-cell">
+        <div id="qwenEngine" class="text-[11px] text-slate-500">—</div>
+        <div class="text-[10px] text-slate-600 mt-2">组件：int8_convrot · vae_bf16 · qwen3vl_8b</div>
+        <div class="text-[10px] text-slate-600 mt-1">LoRA：<span id="qwenLora">—</span></div>
+        <p class="text-[10px] text-slate-600 mt-2">不吃 SDXL 的 denoise / Checkpoint / LoRA / FaceDetailer。</p>
+      </div>
+      <div class="lane-cell">
+        <div class="flex gap-3 mb-2">
+          <div class="w-20 shrink-0">
+            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="qwenSlot">
+              <img id="qwenImg" class="w-full h-full object-cover hidden" alt="Qwen 编辑原图" />
+              <span id="qwenEmpty" class="text-[9px] text-slate-600 text-center px-1">点画廊<br>「发送至 Qwen 编辑」</span>
+            </div>
+          </div>
+          <div class="flex-1 min-w-0">
+            <label class="block text-xs text-slate-400 mb-1">编辑指令（自然语言）</label>
+            <textarea id="qwenInstr" rows="3" class="w-full rounded-lg px-3 py-2 text-sm"
+              placeholder="描述「改成什么」+「保留什么」；例如：把表情改成自然温柔的微笑，保持人物身份、发型、服装、画风与构图一致"></textarea>
+            <div class="flex flex-wrap gap-1 mt-1">
+              <button onclick="qwenTpl('expr')" class="chip">改表情</button>
+              <button onclick="qwenTpl('bg')" class="chip">换背景</button>
+              <button onclick="qwenTpl('action')" class="chip">调整动作</button>
+              <button onclick="$('qwenInstr').value=''" class="chip">清空</button>
+            </div>
           </div>
         </div>
-        <p class="text-[10px] text-slate-600 mt-1">沿用上方 Checkpoint / LoRA / 正负提示词 / 步数 / CFG / 种子；结果写入关键帧图库，不覆盖原图。</p>
-      </div>
-
-      <div class="mt-4">
-        <div class="flex items-center justify-between mb-2">
-          <span class="text-xs text-slate-400">关键帧图库 <span class="text-slate-600">（悬停选「起」「终」）</span></span>
-          <button onclick="loadKeyframes()" class="text-xs text-slate-500 hover:text-slate-300">刷新</button>
-        </div>
-        <div id="kgrid" class="grid grid-cols-3 gap-2 max-h-[420px] overflow-y-auto pr-1"></div>
-      </div>
-    </section>
-
-    <!-- 右：视频 -->
-    <section class="card p-5">
-      <div class="flex items-center justify-between mb-3">
-        <h2 class="font-medium">② 视频生成</h2>
-        <span id="engine" class="text-xs text-slate-500">—</span>
-      </div>
-
-      <div class="grid grid-cols-6 gap-1 p-1 rounded-xl bg-[#0f131b] border border-[#2a3242] mb-3" id="tabBox"></div>
-
-      <!-- H3 原声 -->
-      <div data-p="h3" class="pblock">
-        <div class="grid grid-cols-3 gap-2 mb-2">
-          <div><label class="block text-xs text-slate-400 mb-1">宽</label><input id="h3W" type="number" value="576" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-          <div><label class="block text-xs text-slate-400 mb-1">高</label><input id="h3H" type="number" value="1024" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-          <div><label class="block text-xs text-slate-400 mb-1">帧数</label><input id="h3L" type="number" value="73" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-        </div>
-        <label class="block text-xs text-slate-400 mb-1">声音 / 音效描述（可选）</label>
-        <textarea id="h3Sound" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-2"
-          placeholder="留空走默认配乐；例如：细腻的呼吸声、衣物摩擦声、柔和室内环境音，无背景音乐"></textarea>
-        <p class="text-[11px] text-emerald-400/80 mb-3">音画同步直出，成片自带音轨。帧数需满足 (n−5) 能被 17 整除，会自动吸附。</p>
-      </div>
-
-      <!-- T2V -->
-      <div data-p="t2v" class="pblock">
-        <div class="grid grid-cols-3 gap-2 mb-3">
-          <div><label class="block text-xs text-slate-400 mb-1">宽</label><input id="t2vW" type="number" value="480" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-          <div><label class="block text-xs text-slate-400 mb-1">高</label><input id="t2vH" type="number" value="832" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-          <div><label class="block text-xs text-slate-400 mb-1">帧数</label><input id="t2vL" type="number" value="49" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-        </div>
-        <p class="text-[11px] text-amber-400/80 mb-3">本地无专用 T2V 模型，此模式用 I2V 权重 + 空潜变量近似，效果弱于真实 T2V。</p>
-      </div>
-
-      <!-- 图片槽（i2v / flf / ref2v / animate） -->
-      <div class="flex gap-3 mb-3 pblock" data-p="i2v flf ref2v animate h3">
-        <div class="flex-1">
-          <div class="flex items-center justify-between mb-1">
-            <span class="text-[10px] text-slate-500" id="startLabel">起始帧</span>
-            <button onclick="uploadTo('start')" class="text-[10px] text-indigo-400 hover:text-indigo-300">上传</button>
+        <details class="mb-2">
+          <summary class="text-[11px] text-slate-400 cursor-pointer select-none">负向提示词（可选，CFG 2.5 下生效）</summary>
+          <textarea id="qwenNeg" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mt-1" placeholder="留空即可"></textarea>
+        </details>
+        <div class="assist p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]" id="assist_qwen_edit">
+          <div class="flex gap-1 mb-1">
+            <input id="assistIntent_qwen_edit" class="flex-1 min-w-0 rounded px-2 py-1 text-[11px]" placeholder="一句话意图，如：把背景换成清晨庭院" />
+            <button id="assistBtn_qwen_edit" onclick="assistGen('qwen_edit')" class="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] shrink-0">✨ 生成提示词</button>
           </div>
-          <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="slotStart">
-            <img id="imgStart" class="w-full h-full object-cover hidden" />
-            <span id="emptyStart" class="text-[10px] text-slate-600 px-2 text-center">点「起」或上传</span>
+          <div class="flex flex-wrap gap-1 mb-1">
+            <button class="chip" onclick="assistChip('qwen_edit','把表情改成自然温柔的微笑')">温柔微笑</button>
+            <button class="chip" onclick="assistChip('qwen_edit','背景换成清晨柔光的户外庭院')">清晨庭院背景</button>
+            <button class="chip" onclick="assistChip('qwen_edit','姿势改为侧身回眸、一只手轻抬至胸前')">侧身回眸</button>
           </div>
-        </div>
-        <div class="flex-1" id="endWrap">
-          <div class="flex items-center justify-between mb-1">
-            <span class="text-[10px] text-slate-500">结束帧</span>
-            <button onclick="uploadTo('end')" class="text-[10px] text-fuchsia-400 hover:text-fuchsia-300">上传</button>
+          <div id="assistPrev_qwen_edit" class="hidden">
+            <pre id="assistPrevText_qwen_edit" class="text-[10px] text-slate-300 whitespace-pre-wrap max-h-28 overflow-y-auto bg-[#0b0d12] rounded p-2 mb-1"></pre>
+            <div class="flex gap-1">
+              <button id="assistApply_qwen_edit" onclick="assistApply('qwen_edit')" class="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-[10px]">应用 / 替换</button>
+              <button id="assistUndo_qwen_edit" onclick="assistUndo('qwen_edit')" class="hidden px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[10px]">撤销</button>
+              <button onclick="assistClose('qwen_edit')" class="px-2 py-1 rounded bg-slate-800 text-[10px]">收起</button>
+            </div>
           </div>
-          <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center border-dashed" id="slotEnd">
-            <img id="imgEnd" class="w-full h-full object-cover hidden" />
-            <span id="emptyEnd" class="text-[10px] text-slate-600 px-2 text-center">点「终」指定</span>
-          </div>
+          <div id="assistMsg_qwen_edit" class="text-[10px] text-slate-500 mt-1"></div>
         </div>
       </div>
-
-      <div class="pblock mb-3" data-p="animate">
-        <label class="block text-xs text-slate-400 mb-1">内置驱动素材库</label>
-        <select id="driver" class="w-full rounded-lg px-2 py-1.5 text-xs mb-2" onchange="pickDriver()">
-          <option value="">手动上传…</option>
-        </select>
-        <label class="block text-xs text-slate-400 mb-1">驱动视频（MP4，动作来源）</label>
-        <div class="flex gap-2">
-          <input id="driveName" class="flex-1 rounded-lg px-2 py-1.5 text-xs" placeholder="未选择" readonly />
-          <button onclick="uploadVideo()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">上传</button>
+      <div class="lane-cell">
+        <label class="block text-xs text-slate-400 mb-1">Steps / CFG</label>
+        <div class="flex gap-1 mb-2">
+          <input id="qwenSteps" type="number" min="4" max="60" value="20" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
+          <input id="qwenCfg" type="number" step="0.1" min="1" max="10" value="2.5" class="w-1/2 rounded-lg px-2 py-1.5 text-xs" />
         </div>
-        <p class="text-[11px] text-amber-400/80 mt-1">提示词只描述参考图的人物与背景外观，<b>不要写动作</b>；动作由驱动视频决定。</p>
+        <label class="block text-xs text-slate-400 mb-1">种子</label>
+        <input id="qwenSeed" type="number" placeholder="随机" class="w-full rounded-lg px-2 py-1.5 text-xs mb-2" />
+        <div class="text-[10px] text-slate-500">Sampler：er_sde（固定）</div>
+        <div class="text-[10px] text-slate-500">Scheduler：beta（固定）</div>
+        <div class="rounded-lg bg-[#0f131b] border border-[#2a3242] p-2 mt-2">
+          <div class="text-[10px] text-slate-400">输出尺寸：自适应（跟随原图）</div>
+          <p class="text-[9px] text-slate-600 mt-1">输出尺寸由 Qwen 工作流根据输入图片及内部缩放规则自动确定，当前不支持手动指定宽高。实测示例：480×832 输入，实际输出 768×1344。</p>
+        </div>
+      </div>
+      <div class="lane-cell">
+        <span id="qwenStatus" class="badge bg-slate-800 text-slate-400 cursor-pointer" onclick="gotoLane('qwen')">空闲</span>
+        <div id="qwenStage" class="text-[11px] text-slate-400 mt-2">—</div>
+        <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2"><div id="qwenBar" class="bar h-full" style="width:0%"></div></div>
+        <div id="qwenTask" class="text-[10px] text-slate-600 mt-2 break-all">尚未提交</div>
+      </div>
+      <div class="lane-cell">
+        <button id="btnQwen" onclick="genQwen()" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-medium">生成 Qwen 编辑</button>
+        <div id="qwenOut" class="mt-2"></div>
+        <p class="text-[9px] text-slate-600 mt-2">提交后走 B2 单 Worker 队列，结果进关键帧图库，不覆盖原图。</p>
+      </div>
+    </div>
+  </section>
 
-        <div id="cropWrap" class="mt-3 hidden">
+  <!-- ================= 分区二：视频生成跑道 ================= -->
+  <section class="mb-6" id="videoSection">
+    <div class="flex items-center gap-2 mb-2">
+      <h2 class="font-medium text-sm text-fuchsia-300">分区二 · 视频生成跑道</h2>
+      <span class="text-[11px] text-slate-500">Wan 2.2 高清循环 / MiniMax H3 竖屏原声 / HYC 动作迁移</span>
+    </div>
+    <div class="lane-grid mb-1">
+      <div class="lane-head">Workflow</div><div class="lane-head">Engine</div><div class="lane-head">Inputs</div>
+      <div class="lane-head">Params</div><div class="lane-head">Status</div><div class="lane-head">Output</div>
+    </div>
+
+    <!-- Lane 4：Wan 2.2 高清循环（含既有 i2v / t2v 范式）-->
+    <div class="lane lane-grid" id="lane-wan" data-lane="wan">
+      <div class="lane-cell">
+        <div class="text-sm font-medium">Wan 高清循环</div>
+        <div class="text-[10px] text-slate-500 mt-1">Wan 2.2 · WF_B</div>
+        <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#0f131b] border border-[#2a3242] mt-2" id="tabBox"></div>
+      </div>
+      <div class="lane-cell">
+        <div id="engine" class="text-[11px] text-slate-400">—</div>
+        <div class="pblock mt-2" data-p="i2v flf">
+          <label class="block text-[10px] text-slate-500 mb-1">视频模型（高/低噪对）</label>
+          <select id="model" class="w-full rounded-lg px-2 py-1.5 text-xs"></select>
+        </div>
+        <p class="text-[10px] text-slate-600 mt-2">首尾同图循环 / A→B 过渡 / 运镜 / T2V 近似，均走 B2 单 Worker。</p>
+      </div>
+      <div class="lane-cell">
+        <div class="flex gap-3 mb-2 pblock" data-p="i2v flf">
+          <div class="flex-1">
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-[10px] text-slate-500" id="startLabel">起始帧</span>
+              <button onclick="uploadTo('start')" class="text-[10px] text-indigo-400 hover:text-indigo-300">上传</button>
+            </div>
+            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="slotStart">
+              <img id="imgStart" class="w-full h-full object-cover hidden" />
+              <span id="emptyStart" class="text-[10px] text-slate-600 px-2 text-center">点「起」或上传</span>
+            </div>
+          </div>
+          <div class="flex-1" id="endWrap">
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-[10px] text-slate-500">结束帧</span>
+              <button onclick="uploadTo('end')" class="text-[10px] text-fuchsia-400 hover:text-fuchsia-300">上传</button>
+            </div>
+            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center border-dashed" id="slotEnd">
+              <img id="imgEnd" class="w-full h-full object-cover hidden" />
+              <span id="emptyEnd" class="text-[10px] text-slate-600 px-2 text-center">点「终」指定</span>
+            </div>
+          </div>
+        </div>
+        <label class="flex items-center gap-2 mb-2 pblock" data-p="flf">
+          <input id="loopChk" type="checkbox" checked onchange="syncMode()" class="accent-indigo-500" />
+          <span class="text-xs text-slate-400">首尾同图循环（取消则用 A→B 过渡）</span>
+        </label>
+        <label class="block text-xs text-slate-400 mb-1" id="promptLabel">动作提示词</label>
+        <textarea id="motion" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-1"></textarea>
+        <details class="mb-2">
+          <summary class="text-[11px] text-slate-400 cursor-pointer select-none">负向提示词</summary>
+          <textarea id="wanNeg" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mt-1"></textarea>
+        </details>
+        <div class="assist p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]" id="assist_wan_loop">
+          <div class="flex gap-1 mb-1">
+            <input id="assistIntent_wan_loop" class="flex-1 min-w-0 rounded px-2 py-1 text-[11px]" placeholder="一句话意图，如：呼吸起伏 发丝飘动 无缝循环" />
+            <button id="assistBtn_wan_loop" onclick="assistGen('wan_loop')" class="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] shrink-0">✨ 生成提示词</button>
+          </div>
+          <div class="flex flex-wrap gap-1 mb-1">
+            <button class="chip" onclick="assistChip('wan_loop','呼吸起伏 发丝飘动 眨眼 无缝循环')">呼吸·发丝循环</button>
+            <button class="chip" onclick="assistChip('wan_loop','裙摆轻摆 微笑 固定镜头')">裙摆·微笑</button>
+            <button class="chip" onclick="assistChip('wan_loop','海浪缓慢起伏 循环 镜头静止')">海浪循环</button>
+          </div>
+          <div id="assistPrev_wan_loop" class="hidden">
+            <pre id="assistPrevText_wan_loop" class="text-[10px] text-slate-300 whitespace-pre-wrap max-h-28 overflow-y-auto bg-[#0b0d12] rounded p-2 mb-1"></pre>
+            <div class="flex gap-1">
+              <button id="assistApply_wan_loop" onclick="assistApply('wan_loop')" class="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-[10px]">应用 / 替换</button>
+              <button id="assistUndo_wan_loop" onclick="assistUndo('wan_loop')" class="hidden px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[10px]">撤销</button>
+              <button onclick="assistClose('wan_loop')" class="px-2 py-1 rounded bg-slate-800 text-[10px]">收起</button>
+            </div>
+          </div>
+          <div id="assistMsg_wan_loop" class="text-[10px] text-slate-500 mt-1"></div>
+        </div>
+      </div>
+      <div class="lane-cell">
+        <div class="pblock mb-2" data-p="t2v">
+          <label class="block text-xs text-slate-400 mb-1">宽 / 高 / 帧数</label>
+          <div class="flex gap-1">
+            <input id="t2vW" type="number" value="480" class="w-1/3 rounded-lg px-2 py-1.5 text-xs" />
+            <input id="t2vH" type="number" value="832" class="w-1/3 rounded-lg px-2 py-1.5 text-xs" />
+            <input id="t2vL" type="number" value="49" class="w-1/3 rounded-lg px-2 py-1.5 text-xs" />
+          </div>
+          <p class="text-[10px] text-amber-400/80 mt-1">本地无专用 T2V 模型，此模式用 I2V 权重 + 空潜变量近似，效果弱于真实 T2V。</p>
+        </div>
+        <label class="block text-xs text-slate-400 mb-1">种子</label>
+        <input id="seedB" type="number" placeholder="种子（随机）" class="w-full rounded-lg px-2 py-1.5 text-xs mb-2" />
+        <p class="text-[10px] text-slate-600">循环 / 过渡 / 运镜默认 480×832 · 49 帧（WF_B 固定几何）。</p>
+      </div>
+      <div class="lane-cell">
+        <span id="wanStatus" class="badge bg-slate-800 text-slate-400 cursor-pointer" onclick="gotoLane('wan')">空闲</span>
+        <div id="stage" class="text-[11px] text-slate-400 mt-2">空闲</div>
+        <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2"><div id="bar" class="bar h-full" style="width:0%"></div></div>
+        <div id="elapsed" class="text-[10px] text-slate-500 mt-1"></div>
+        <div id="wanTask" class="text-[10px] text-slate-600 mt-1 break-all"></div>
+      </div>
+      <div class="lane-cell">
+        <button id="btnB" onclick="genVideo('wan')" class="w-full py-2.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-sm font-medium">生成</button>
+        <div id="wanOut" class="mt-2"></div>
+      </div>
+    </div>
+
+    <!-- Lane 5：MiniMax H3 竖屏原声（含既有 ref2v 范式）-->
+    <div class="lane lane-grid" id="lane-h3" data-lane="h3">
+      <div class="lane-cell">
+        <div class="text-sm font-medium">H3 竖屏原声</div>
+        <div class="text-[10px] text-slate-500 mt-1">MiniMax H3 · 音画同步</div>
+        <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0f131b] border border-[#2a3242] mt-2" id="h3Modes"></div>
+      </div>
+      <div class="lane-cell">
+        <div id="h3Engine" class="text-[11px] text-slate-400">—</div>
+        <p class="text-[10px] text-emerald-400/80 mt-2">音画同步直出，成片自带音轨。帧数需满足 (n−5) 能被 17 整除，会自动吸附。</p>
+        <p class="text-[10px] text-slate-600 mt-1">Ref2V：主体参考范式，同引擎独立模板。</p>
+      </div>
+      <div class="lane-cell">
+        <div class="flex gap-3 mb-2">
+          <div class="w-20 shrink-0">
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-[10px] text-slate-500" id="h3StartLabel">首帧</span>
+              <button onclick="uploadToLane('h3')" class="text-[10px] text-indigo-400 hover:text-indigo-300">上传</button>
+            </div>
+            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="h3Slot">
+              <img id="h3Img" class="w-full h-full object-cover hidden" />
+              <span id="h3Empty" class="text-[9px] text-slate-600 px-1 text-center">画廊接力或上传</span>
+            </div>
+          </div>
+          <div class="flex-1 min-w-0">
+            <label class="block text-xs text-slate-400 mb-1" id="h3PromptLabel">画面动作提示词</label>
+            <textarea id="h3Motion" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-1"></textarea>
+            <label class="block text-[11px] text-slate-400 mb-1">声音 / 音效描述（可选）</label>
+            <textarea id="h3Sound" rows="2" class="w-full rounded-lg px-3 py-2 text-sm"
+              placeholder="留空走默认配乐；例如：细腻的呼吸声、衣物摩擦声、柔和室内环境音，无背景音乐"></textarea>
+          </div>
+        </div>
+        <details class="mb-2">
+          <summary class="text-[11px] text-slate-400 cursor-pointer select-none">负向提示词</summary>
+          <textarea id="h3Neg" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mt-1"></textarea>
+        </details>
+        <div class="assist p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]" id="assist_h3_audio">
+          <div class="flex gap-1 mb-1">
+            <input id="assistIntent_h3_audio" class="flex-1 min-w-0 rounded px-2 py-1 text-[11px]" placeholder="一句话意图，如：雨中漫步 雨声 无背景音乐" />
+            <button id="assistBtn_h3_audio" onclick="assistGen('h3_audio')" class="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] shrink-0">✨ 生成提示词</button>
+          </div>
+          <div class="flex flex-wrap gap-1 mb-1">
+            <button class="chip" onclick="assistChip('h3_audio','竖屏 呼吸起伏 衣物摩擦 无背景音乐')">呼吸·衣物原声</button>
+            <button class="chip" onclick="assistChip('h3_audio','雨中漫步 雨声 环境音 镜头静止')">雨中漫步</button>
+            <button class="chip" onclick="assistChip('h3_audio','人物开口说话 口型同步 室内环境音')">开口说话</button>
+          </div>
+          <div id="assistPrev_h3_audio" class="hidden">
+            <pre id="assistPrevText_h3_audio" class="text-[10px] text-slate-300 whitespace-pre-wrap max-h-28 overflow-y-auto bg-[#0b0d12] rounded p-2 mb-1"></pre>
+            <div class="flex gap-1">
+              <button id="assistApply_h3_audio" onclick="assistApply('h3_audio')" class="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-[10px]">应用 / 替换</button>
+              <button id="assistUndo_h3_audio" onclick="assistUndo('h3_audio')" class="hidden px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[10px]">撤销</button>
+              <button onclick="assistClose('h3_audio')" class="px-2 py-1 rounded bg-slate-800 text-[10px]">收起</button>
+            </div>
+          </div>
+          <div id="assistMsg_h3_audio" class="text-[10px] text-slate-500 mt-1"></div>
+        </div>
+      </div>
+      <div class="lane-cell">
+        <div class="pblock" data-p="h3">
+          <label class="block text-xs text-slate-400 mb-1">宽 / 高 / 帧数</label>
+          <div class="flex gap-1 mb-2">
+            <input id="h3W" type="number" value="576" class="w-1/3 rounded-lg px-2 py-1.5 text-xs" />
+            <input id="h3H" type="number" value="1024" class="w-1/3 rounded-lg px-2 py-1.5 text-xs" />
+            <input id="h3L" type="number" value="73" class="w-1/3 rounded-lg px-2 py-1.5 text-xs" />
+          </div>
+        </div>
+        <label class="block text-xs text-slate-400 mb-1">种子</label>
+        <input id="h3Seed" type="number" placeholder="种子（随机）" class="w-full rounded-lg px-2 py-1.5 text-xs" />
+      </div>
+      <div class="lane-cell">
+        <span id="h3Status" class="badge bg-slate-800 text-slate-400 cursor-pointer" onclick="gotoLane('h3')">空闲</span>
+        <div id="h3Stage" class="text-[11px] text-slate-400 mt-2">—</div>
+        <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2"><div id="h3Bar" class="bar h-full" style="width:0%"></div></div>
+        <div id="h3Task" class="text-[10px] text-slate-600 mt-2 break-all"></div>
+      </div>
+      <div class="lane-cell">
+        <button id="btnH3" onclick="genVideo('h3')" class="w-full py-2.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-sm font-medium">生成原声视频</button>
+        <div id="h3Out" class="mt-2"></div>
+      </div>
+    </div>
+
+    <!-- Lane 6：HYC 动作迁移（Animate）-->
+    <div class="lane lane-grid" id="lane-anim" data-lane="anim">
+      <div class="lane-cell">
+        <div class="text-sm font-medium">HYC 动作迁移</div>
+        <div class="text-[10px] text-slate-500 mt-1">Wan-Animate-2</div>
+        <div class="text-[10px] text-slate-600 mt-1">参考图 + 驱动视频</div>
+      </div>
+      <div class="lane-cell">
+        <div id="animEngine" class="text-[11px] text-slate-400">Wan-Animate-2 · 464×816/33f/6步</div>
+        <p class="text-[10px] text-amber-400/80 mt-2">提示词只描述参考图的人物与背景外观，<b>不要写动作</b>；动作由驱动视频决定。</p>
+      </div>
+      <div class="lane-cell">
+        <div class="flex gap-3 mb-2">
+          <div class="w-20 shrink-0">
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-[10px] text-slate-500">角色参考图</span>
+              <button onclick="uploadToLane('anim')" class="text-[10px] text-indigo-400 hover:text-indigo-300">上传</button>
+            </div>
+            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="animSlot">
+              <img id="animImg" class="w-full h-full object-cover hidden" />
+              <span id="animEmpty" class="text-[9px] text-slate-600 px-1 text-center">画廊接力或上传</span>
+            </div>
+          </div>
+          <div class="flex-1 min-w-0">
+            <label class="block text-[11px] text-slate-400 mb-1">内置驱动素材库</label>
+            <select id="driver" class="w-full rounded-lg px-2 py-1.5 text-xs mb-1" onchange="pickDriver()">
+              <option value="">手动上传…</option>
+            </select>
+            <label class="block text-[11px] text-slate-400 mb-1">驱动视频（MP4，动作来源）</label>
+            <div class="flex gap-2">
+              <input id="driveName" class="flex-1 min-w-0 rounded-lg px-2 py-1.5 text-xs" placeholder="未选择" readonly />
+              <button onclick="uploadVideo()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs shrink-0">上传</button>
+            </div>
+          </div>
+        </div>
+        <label class="block text-xs text-slate-400 mb-1">外观提示词（不写动作）</label>
+        <textarea id="animMotion" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-1"></textarea>
+        <details class="mb-2">
+          <summary class="text-[11px] text-slate-400 cursor-pointer select-none">负向提示词</summary>
+          <textarea id="animNeg" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mt-1"></textarea>
+        </details>
+        <div class="assist p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]" id="assist_animate">
+          <div class="flex gap-1 mb-1">
+            <input id="assistIntent_animate" class="flex-1 min-w-0 rounded px-2 py-1 text-[11px]" placeholder="一句话意图，如：银发精灵 礼服 外观一致" />
+            <button id="assistBtn_animate" onclick="assistGen('animate')" class="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] shrink-0">✨ 生成提示词</button>
+          </div>
+          <div class="flex flex-wrap gap-1 mb-1">
+            <button class="chip" onclick="assistChip('animate','保持参考图外观 关节连续 镜头稳定')">外观一致·关节连续</button>
+            <button class="chip" onclick="assistChip('animate','银发精灵 白色礼服 背景不变')">银发精灵·礼服</button>
+            <button class="chip" onclick="assistChip('animate','自然重心惯性 无多余肢体 无无关运动')">物理动态约束</button>
+          </div>
+          <div id="assistPrev_animate" class="hidden">
+            <pre id="assistPrevText_animate" class="text-[10px] text-slate-300 whitespace-pre-wrap max-h-28 overflow-y-auto bg-[#0b0d12] rounded p-2 mb-1"></pre>
+            <div class="flex gap-1">
+              <button id="assistApply_animate" onclick="assistApply('animate')" class="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-[10px]">应用 / 替换</button>
+              <button id="assistUndo_animate" onclick="assistUndo('animate')" class="hidden px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[10px]">撤销</button>
+              <button onclick="assistClose('animate')" class="px-2 py-1 rounded bg-slate-800 text-[10px]">收起</button>
+            </div>
+          </div>
+          <div id="assistMsg_animate" class="text-[10px] text-slate-500 mt-1"></div>
+        </div>
+      </div>
+      <div class="lane-cell">
+        <div id="cropWrap" class="hidden">
           <div class="flex items-center justify-between mb-1">
             <span class="text-xs text-slate-400">水平取景偏移（crop_x）</span>
             <span id="cropVal" class="text-xs text-indigo-300 tabular-nums">0 px</span>
@@ -209,132 +594,59 @@
           </div>
           <p class="text-[10px] text-slate-600 mt-1">预览为后端 FFmpeg 真实裁切（512×896），非 CSS 拉伸。</p>
         </div>
+        <div id="cropHint" class="text-[10px] text-slate-600 mb-2">选择内置驱动素材后出现 crop_x 滑块与实时预览。</div>
+        <label class="block text-xs text-slate-400 mb-1">种子</label>
+        <input id="animSeed" type="number" placeholder="种子（随机）" class="w-full rounded-lg px-2 py-1.5 text-xs" />
+        <p class="text-[10px] text-slate-600 mt-2">输出固定 464×816 · 33 帧 · 6 步。</p>
       </div>
-
-      <label class="flex items-center gap-2 mb-3 pblock" data-p="flf">
-        <input id="loopChk" type="checkbox" checked onchange="syncMode()" class="accent-indigo-500" />
-        <span class="text-xs text-slate-400">首尾同图循环（取消则用 A→B 过渡）</span>
-      </label>
-
-      <div class="pblock" data-p="i2v flf">
-        <label class="block text-xs text-slate-400 mb-1">视频模型（高/低噪对）</label>
-        <select id="model" class="w-full rounded-lg px-3 py-2 text-xs mb-3"></select>
+      <div class="lane-cell">
+        <span id="animStatus" class="badge bg-slate-800 text-slate-400 cursor-pointer" onclick="gotoLane('anim')">空闲</span>
+        <div id="animStage" class="text-[11px] text-slate-400 mt-2">—</div>
+        <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2"><div id="animBar" class="bar h-full" style="width:0%"></div></div>
+        <div id="animTask" class="text-[10px] text-slate-600 mt-2 break-all"></div>
       </div>
-
-      <label class="block text-xs text-slate-400 mb-1" id="promptLabel">动作提示词</label>
-      <textarea id="motion" rows="3" class="w-full rounded-lg px-3 py-2 text-sm mb-2"></textarea>
-
-      <div class="flex gap-2 mb-4">
-        <input id="seedB" type="number" placeholder="种子（随机）" class="flex-1 rounded-lg px-2 py-1.5 text-xs" />
-        <button id="btnB" onclick="genVideo()" class="px-4 py-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-xs font-medium">生成</button>
-      </div>
-
-      <div class="mb-4">
-        <div class="flex items-center justify-between text-xs mb-1">
-          <span id="stage" class="text-slate-400">空闲</span>
-          <span id="elapsed" class="text-slate-500"></span>
-        </div>
-        <div class="h-2 rounded-full bg-slate-800 overflow-hidden"><div id="bar" class="bar h-full" style="width:0%"></div></div>
-      </div>
-
-      <div class="flex items-center justify-between mb-2">
-        <span class="text-xs text-slate-400">成片库</span>
-        <button onclick="loadVideos()" class="text-xs text-slate-500 hover:text-slate-300">刷新</button>
-      </div>
-      <div id="vgrid" class="grid grid-cols-2 gap-2 max-h-[360px] overflow-y-auto pr-1"></div>
-    </section>
-  </div>
-
-  <!-- ===== B4-2：Qwen2.1 指令编辑（独立引擎，与 SDXL 面板互不共享参数）===== -->
-  <section class="card p-5 mt-5" id="qwenPanel">
-    <div class="flex items-center justify-between mb-3">
-      <h2 class="font-medium">③ Qwen2.1 指令编辑 <span class="text-xs text-slate-500">Qwen-Image-2.1 Base · 自然语言改图</span></h2>
-      <span id="qwenEngine" class="text-xs text-slate-500">—</span>
-    </div>
-
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
-      <div>
-        <div class="flex gap-3 mb-3">
-          <div class="w-24 shrink-0">
-            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="qwenSlot">
-              <img id="qwenImg" class="w-full h-full object-cover hidden" alt="Qwen 编辑原图" />
-              <span id="qwenEmpty" class="text-[9px] text-slate-600 text-center px-1">点画廊<br>「发送至 Qwen 编辑」</span>
-            </div>
-          </div>
-          <div class="flex-1 min-w-0">
-            <label class="block text-xs text-slate-400 mb-1">编辑指令（自然语言）</label>
-            <textarea id="qwenInstr" rows="4" class="w-full rounded-lg px-3 py-2 text-sm"
-              placeholder="描述「改成什么」+「保留什么」；例如：把表情改成自然温柔的微笑，保持人物身份、发型、服装、画风与构图一致"></textarea>
-            <p class="text-[10px] text-slate-600 mt-1">中文直接可用。指令为空或原图未选时不接受提交。</p>
-          </div>
-        </div>
-
-        <div class="mb-3">
-          <div class="text-[11px] text-slate-400 mb-1">快捷指令模板</div>
-          <div class="flex flex-wrap gap-1">
-            <button onclick="qwenTpl('expr')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">改表情</button>
-            <button onclick="qwenTpl('bg')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">换背景</button>
-            <button onclick="qwenTpl('action')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">调整动作</button>
-            <button onclick="$('qwenInstr').value=''" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-400">清空</button>
-          </div>
-        </div>
-
-        <label class="block text-xs text-slate-400 mb-1">负向提示词（可选，CFG 2.5 下生效）</label>
-        <textarea id="qwenNeg" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-3"
-          placeholder="留空即可"></textarea>
-      </div>
-
-      <div>
-        <div class="grid grid-cols-3 gap-2 mb-3">
-          <div><label class="block text-xs text-slate-400 mb-1">Steps</label>
-               <input id="qwenSteps" type="number" min="4" max="60" value="20" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-          <div><label class="block text-xs text-slate-400 mb-1">CFG</label>
-               <input id="qwenCfg" type="number" step="0.1" min="1" max="10" value="2.5" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-          <div><label class="block text-xs text-slate-400 mb-1">种子</label>
-               <input id="qwenSeed" type="number" placeholder="随机" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
-        </div>
-        <div class="grid grid-cols-2 gap-2 mb-3">
-          <div><label class="block text-xs text-slate-400 mb-1">Sampler</label>
-               <div class="rounded-lg px-2 py-1.5 text-xs bg-[#0f131b] border border-[#2a3242] text-slate-300">er_sde <span class="text-slate-600">固定</span></div></div>
-          <div><label class="block text-xs text-slate-400 mb-1">Scheduler</label>
-               <div class="rounded-lg px-2 py-1.5 text-xs bg-[#0f131b] border border-[#2a3242] text-slate-300">beta <span class="text-slate-600">固定</span></div></div>
-        </div>
-        <div class="rounded-xl bg-[#0f131b] border border-[#2a3242] p-3 mb-3">
-          <div class="flex items-center justify-between text-[11px]">
-            <span class="text-slate-400">输出尺寸</span>
-            <span class="text-slate-200">自适应（跟随原图）</span>
-          </div>
-          <p class="text-[10px] text-slate-600 mt-1">输出尺寸由 Qwen 工作流根据输入图片及内部缩放规则自动确定，当前不支持手动指定宽高。实测示例：480×832 输入，实际输出 768×1344。</p>
-          <div class="flex items-center justify-between text-[11px] mt-2">
-            <span class="text-slate-400">组件</span>
-            <span class="text-slate-300">int8_convrot · vae_bf16 · qwen3vl_8b</span>
-          </div>
-          <div class="flex items-center justify-between text-[11px] mt-1">
-            <span class="text-slate-400">LoRA</span>
-            <span id="qwenLora" class="text-slate-500">—</span>
-          </div>
-        </div>
-
-        <button id="btnQwen" onclick="genQwen()" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-medium">生成 Qwen 编辑</button>
-        <div class="mt-2 p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]">
-          <div class="flex items-center justify-between text-[10px] text-slate-500">
-            <span>Qwen 任务状态</span><span id="qwenStage">—</span>
-          </div>
-          <div class="text-[10px] text-slate-600 mt-1" id="qwenTask">尚未提交</div>
-        </div>
-        <p class="text-[10px] text-slate-600 mt-2">独立引擎：不吃 SDXL 的 denoise / Checkpoint / LoRA / FaceDetailer；提交后走 B2 单 Worker 队列，结果进关键帧图库，不覆盖原图。</p>
+      <div class="lane-cell">
+        <button id="btnAnim" onclick="genVideo('anim')" class="w-full py-2.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-sm font-medium">生成动作视频</button>
+        <div id="animOut" class="mt-2"></div>
       </div>
     </div>
   </section>
+
+  <!-- ================= 历史画廊 ================= -->
+  <section class="card p-5" id="gallerySection">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="font-medium text-sm">历史画廊</h2>
+      <span class="text-[11px] text-slate-500">图片卡片支持一键接力至三条视频跑道；接力只填槽，不自动提交</span>
+    </div>
+    <div class="flex items-center justify-between mb-2">
+      <span class="text-xs text-slate-400">关键帧图库 <span class="text-slate-600">（悬停选「起」「终」/ 改图 / Qwen / 视频接力）</span></span>
+      <button onclick="loadKeyframes()" class="text-xs text-slate-500 hover:text-slate-300">刷新</button>
+    </div>
+    <div id="kgrid" class="grid grid-cols-6 gap-2 max-h-[420px] overflow-y-auto pr-1 mb-5"></div>
+    <div class="flex items-center justify-between mb-2">
+      <span class="text-xs text-slate-400">成片库</span>
+      <button onclick="loadVideos()" class="text-xs text-slate-500 hover:text-slate-300">刷新</button>
+    </div>
+    <div id="vgrid" class="grid grid-cols-4 gap-2 max-h-[360px] overflow-y-auto pr-1"></div>
+  </section>
+
+</div>
 </div>
 
 <input type="file" id="filePick" class="hidden" accept="image/*" />
+<div id="toast"></div>
 
 <script>
-const S = { lora:null, batch:1, paradigm:"flf",
-            start:null, end:null, drive:null, driverName:null, presets:[], drivers:[],
-            ref:null, lastStatus:null, busy:false,
-            qwen:null, qwenBusy:false, qwenTaskId:null, qwenMeta:null };
+/* ================= B4-UI Lanes & Grid =================
+   保护边界：六条生成链路的 API 路径 / 请求字段 / 默认值 / 防抖（S.busy / S.qwenBusy）
+   与原有语义保持一致；本文件只重组布局并新增提示词助手与跨跑道接力。 */
+const S = { lora:null, batch:1,
+            modes:{wan:"flf", h3:"h3"},
+            starts:{wan:null, h3:null, anim:null}, end:null,
+            drive:null, driverName:null, presets:[], drivers:[],
+            ref:null, lastStatus:null, busy:false, checkpoint:null,
+            qwen:null, qwenBusy:false, qwenTaskId:null, qwenMeta:null,
+            assist:{}, assistUndo:{} };
 const QWEN_TPL = {
   expr: "将人物的表情调整为自然、温柔的微笑，保持人物身份、发型、服装、整体画风与构图尽可能一致，不要改变其他无关细节。",
   bg: "将背景替换为清晨柔光的户外庭院，保持人物身份、发型、服装、姿势和整体画风完全不变，不要改变人物的其他细节。",
@@ -346,6 +658,31 @@ const ENGINE = { t2v:"Wan2.2 Q4 · T2V 近似", i2v:"Wan2.2 Q4 · I2V",
                  h3:"MiniMax H3 · 音画同步原声", ref2v:"MiniMax H3 Ref2V" };
 const BTN = { t2v:"生成视频", i2v:"生成运镜视频", flf:"生成视频", animate:"生成动作视频",
               h3:"生成原声视频", ref2v:"生成参考视频" };
+const PARADIGM_LANE = { t2v:"wan", i2v:"wan", flf:"wan", h3:"h3", ref2v:"h3", animate:"anim" };
+const LANES = ["t2i","i2i","qwen","wan","h3","anim"];
+const LANE_IDS = {
+  t2i:{status:"t2iStatus", stage:"t2iStage", bar:"t2iBar", task:"t2iTask", out:"t2iOut", root:"lane-t2i"},
+  i2i:{status:"i2iStatus", stage:"i2iStage", bar:"i2iBar", task:"i2iTask", out:"i2iOut", root:"lane-i2i"},
+  qwen:{status:"qwenStatus", stage:"qwenStage", bar:"qwenBar", task:"qwenTask", out:"qwenOut", root:"qwenPanel"},
+  wan:{status:"wanStatus", stage:"stage", bar:"bar", task:"wanTask", out:"wanOut", root:"lane-wan", elapsed:"elapsed"},
+  h3:{status:"h3Status", stage:"h3Stage", bar:"h3Bar", task:"h3Task", out:"h3Out", root:"lane-h3"},
+  anim:{status:"animStatus", stage:"animStage", bar:"animBar", task:"animTask", out:"animOut", root:"lane-anim"}
+};
+const LANE_VIDEO_IDS = {
+  wan:{motion:"motion", neg:"wanNeg", seed:"seedB", btn:"btnB"},
+  h3:{motion:"h3Motion", neg:"h3Neg", seed:"h3Seed", btn:"btnH3"},
+  anim:{motion:"animMotion", neg:"animNeg", seed:"animSeed", btn:"btnAnim"}
+};
+const ASSIST_TARGETS = {
+  sdxl_t2i:{positive_prompt:"pos", negative_prompt:"neg"},
+  sdxl_i2i:{positive_prompt:"i2iPos", negative_prompt:"i2iNeg"},
+  qwen_edit:{edit_instruction:"qwenInstr"},
+  wan_loop:{video_prompt:"motion"},
+  h3_audio:{video_prompt:"h3Motion", audio_prompt:"h3Sound"},
+  animate:{video_prompt:"animMotion"}
+};
+const ACTIVE = ["queued","submitting","submitted","running","muxing"];
+const TERMINAL = ["succeeded","failed","canceled","orphaned"];
 const pctFor = s => {
   if(!s) return 0;
   if(s.includes("高噪")) return 30; if(s.includes("低噪")) return 62;
@@ -359,18 +696,38 @@ const pctFor = s => {
 async function api(path, body){
   const opt = body===undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)};
   const r = await fetch(path, opt);
-  if(!r.ok){ let t=await r.text(); try{ t=JSON.parse(t).detail||t; }catch(e){} throw new Error(t); }
+  if(!r.ok){ let t=await r.text(); try{ t=JSON.parse(t).detail||t; }catch(e){} if(typeof t!=="string") t=JSON.stringify(t); throw new Error(t); }
   return r.json();
+}
+
+function showToast(msg){
+  const t=$("toast"); t.textContent=msg; t.classList.add("show");
+  clearTimeout(t._timer); t._timer=setTimeout(()=>t.classList.remove("show"), 2600);
+}
+function gotoLane(l){ const el=$(LANE_IDS[l].root); if(el) el.scrollIntoView({block:"start",behavior:"smooth"}); }
+function gotoGallery(){ $("gallerySection").scrollIntoView({block:"start",behavior:"smooth"}); }
+function gotoActiveLane(){
+  for(const l of LANES){ const t=S.laneTasks&&S.laneTasks[l]; if(t&&ACTIVE.includes(t.status)){ gotoLane(l); return; } }
+  gotoGallery();
 }
 
 async function boot(){
   const m = await api("/api/meta");
-  $("lora").innerHTML = m.loras.map(l=>`<option value="${l}">${l}</option>`).join("");
+  const loraOpts = m.loras.map(l=>`<option value="${l}">${l}</option>`).join("");
+  $("lora").innerHTML = loraOpts;
+  $("i2iLora").innerHTML = loraOpts;
   const pref = m.loras.find(l=>l.includes("Velina_ZZZ")) || m.loras[0];
-  if(pref) $("lora").value = pref;
+  if(pref){ $("lora").value = pref; $("i2iLora").value = pref; }
   $("pos").value = m.defaults.positive;
   $("neg").value = m.defaults.negative;
+  $("i2iPos").value = m.defaults.positive;
+  $("i2iNeg").value = m.defaults.negative;
   $("motion").value = m.defaults.motion;
+  $("h3Motion").value = m.defaults.motion;
+  $("animMotion").value = m.defaults.motion;
+  $("wanNeg").value = m.defaults.negative;
+  $("h3Neg").value = m.defaults.negative;
+  $("animNeg").value = m.defaults.negative;
   $("model").innerHTML = (m.models||[]).map(x=>`<option value="${x.id}">${x.label}</option>`).join("") || `<option value="q4">Dasiwa Q4</option>`;
   try{
     S.presets = await api("/api/presets");
@@ -383,13 +740,20 @@ async function boot(){
     $("driver").innerHTML = `<option value="">手动上传…</option>` +
       dv.map(d=>`<option value="${d.name}">${d.name}（${d.w}×${d.h}）</option>`).join("");
   }catch(e){}
-  $("tabBox").innerHTML = (m.paradigms||[]).map(p=>`
+  // 范式页签按跑道拆分：Wan 保留 flf/i2v/t2v，H3 保留 h3/ref2v，Animate 固定
+  const ps = m.paradigms||[];
+  $("tabBox").innerHTML = ps.filter(p=>["flf","i2v","t2v"].includes(p.id)).map(p=>`
     <button data-p="${p.id}" title="${p.note||''}"
       class="tab py-2 rounded-lg text-[11px] ${p.enabled?'':'off'}">${p.label}</button>`).join("");
-  document.querySelectorAll("#tabBox .tab").forEach(b=>{
-    const p=(m.paradigms||[]).find(x=>x.id===b.dataset.p);
-    if(p && !p.enabled){ b.onclick=()=>alert(p.label+"："+p.note); return; }
-    b.onclick=()=>setParadigm(b.dataset.p);
+  $("h3Modes").innerHTML = ps.filter(p=>["h3","ref2v"].includes(p.id)).map(p=>`
+    <button data-p="${p.id}" title="${p.note||''}"
+      class="tab py-2 rounded-lg text-[11px] ${p.enabled?'':'off'}">${p.label}</button>`).join("");
+  [["tabBox","wan"],["h3Modes","h3"]].forEach(([box,lane])=>{
+    document.querySelectorAll("#"+box+" .tab").forEach(b=>{
+      const p=ps.find(x=>x.id===b.dataset.p);
+      if(p && !p.enabled){ b.onclick=()=>alert(p.label+"："+p.note); return; }
+      b.onclick=()=>setParadigm(b.dataset.p);
+    });
   });
   document.querySelectorAll("#batchBox .bt").forEach(b=>b.onclick=()=>{
     S.batch=+b.dataset.b;
@@ -397,30 +761,43 @@ async function boot(){
     b.className="bt flex-1 py-1.5 rounded-lg text-xs bg-indigo-600";
   });
   setParadigm("flf");
+  setParadigm("h3");
   loadQwenMeta();
   await Promise.all([loadKeyframes(), loadVideos()]);
   connectWS();
+  pollTasks();
+  setInterval(pollTasks, 2500);
 }
 
 function setParadigm(p){
-  S.paradigm=p;
-  document.querySelectorAll("#tabBox .tab").forEach(b=>b.classList.toggle("on", b.dataset.p===p));
-  document.querySelectorAll(".pblock").forEach(el=>{
+  const lane = PARADIGM_LANE[p]; if(!lane) return;
+  if(lane==="wan") S.modes.wan=p; else if(lane==="h3") S.modes.h3=p;
+  const root = $(LANE_IDS[lane].root);
+  root.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on", b.dataset.p===p));
+  root.querySelectorAll(".pblock").forEach(el=>{
     el.style.display = el.dataset.p.split(" ").includes(p) ? "" : "none";
   });
-  $("endWrap").style.display = (p==="flf") ? "" : "none";
-  $("startLabel").textContent = p==="ref2v" ? "角色参考图" : "起始帧";
-  $("promptLabel").textContent = p==="t2v" ? "画面提示词" : (p==="ref2v" ? "场景 / 动作提示词" : "动作提示词");
-  $("engine").textContent = ENGINE[p]||"";
-  $("btnB").textContent = BTN[p]||"生成";
-  syncMode();
+  if(lane==="wan"){
+    $("endWrap").style.display = (p==="flf") ? "" : "none";
+    $("promptLabel").textContent = p==="t2v" ? "画面提示词" : "动作提示词";
+    $("engine").textContent = ENGINE[p]||"";
+    $("btnB").textContent = BTN[p]||"生成";
+    syncMode();
+  }
+  if(lane==="h3"){
+    $("h3StartLabel").textContent = p==="ref2v" ? "角色参考图" : "首帧";
+    $("h3PromptLabel").textContent = p==="ref2v" ? "场景 / 动作提示词" : "画面动作提示词";
+    $("h3Engine").textContent = ENGINE[p]||"";
+    $("btnH3").textContent = BTN[p]||"生成";
+  }
 }
-function syncMode(){ $("endWrap").style.display = (S.paradigm==="flf" && !$("loopChk").checked) ? "" : "none"; }
+function syncMode(){ $("endWrap").style.display = (S.modes.wan==="flf" && !$("loopChk").checked) ? "" : "none"; }
 
+/* ---- 画廊 ---- */
 async function loadKeyframes(){
   const items = await api("/api/keyframes");
   const g = $("kgrid");
-  if(!items.length){ g.innerHTML = `<div class="col-span-3 text-xs text-slate-600 py-6 text-center">还没有关键帧</div>`; return; }
+  if(!items.length){ g.innerHTML = `<div class="col-span-6 text-xs text-slate-600 py-6 text-center">还没有关键帧</div>`; return; }
   g.innerHTML = items.map(it=>`
     <div class="thumb rounded-lg overflow-hidden group relative">
       <img src="${it.url}" class="w-full aspect-[480/832] object-cover" loading="lazy" />
@@ -431,6 +808,11 @@ async function loadKeyframes(){
         </div>
         <button onclick="sendToI2I('${it.rel}','${it.url}')" class="py-1 rounded bg-slate-700/90 hover:bg-slate-600 text-[10px]">发送至改图</button>
         <button onclick="sendToQwen('${it.rel}','${it.url}')" class="py-1 rounded bg-emerald-700/90 hover:bg-emerald-600 text-[10px]">发送至 Qwen 编辑</button>
+        <div class="flex gap-1">
+          <button onclick="sendToVideo('h3','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-indigo-900/90 hover:bg-indigo-700 text-[9px]">→H3</button>
+          <button onclick="sendToVideo('anim','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-indigo-900/90 hover:bg-indigo-700 text-[9px]">→Animate</button>
+          <button onclick="sendToVideo('wan','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-indigo-900/90 hover:bg-indigo-700 text-[9px]">→Wan</button>
+        </div>
       </div>
     </div>`).join("");
 }
@@ -438,7 +820,8 @@ async function loadKeyframes(){
 async function loadVideos(){
   const items = await api("/api/videos");
   const g = $("vgrid");
-  if(!items.length){ g.innerHTML = `<div class="col-span-2 text-xs text-slate-600 py-6 text-center">还没有成片</div>`; return; }  g.innerHTML = items.map(it=>`
+  if(!items.length){ g.innerHTML = `<div class="col-span-4 text-xs text-slate-600 py-6 text-center">还没有成片</div>`; return; }
+  g.innerHTML = items.map(it=>`
     <div class="thumb rounded-lg overflow-hidden">
       <video src="${it.url}" loop muted autoplay playsinline controls class="w-full aspect-[960/1664] object-cover bg-black"></video>
       <div class="px-2 py-1.5">
@@ -454,17 +837,40 @@ async function loadVideos(){
     </div>`).join("");
 }
 
-function pick(which, rel, url){
-  S[which]=rel;
-  const img=$(which==="start"?"imgStart":"imgEnd"), slot=$(which==="start"?"slotStart":"slotEnd");
-  const empty=$(which==="start"?"emptyStart":"emptyEnd");
+/* ---- 参考图槽位（每条视频跑道独立，互不串槽）---- */
+const LANE_SLOT = {
+  wan:{img:"imgStart", empty:"emptyStart", slot:"slotStart"},
+  h3:{img:"h3Img", empty:"h3Empty", slot:"h3Slot"},
+  anim:{img:"animImg", empty:"animEmpty", slot:"animSlot"}
+};
+function pickLane(lane, rel, url){
+  S.starts[lane]=rel;
+  const ids=LANE_SLOT[lane];
+  const img=$(ids.img), slot=$(ids.slot), empty=$(ids.empty);
   img.src=url; img.classList.remove("hidden"); empty.classList.add("hidden");
-  slot.classList.add(which==="start"?"sel":"selend");
-  if(which==="end" && S.paradigm==="flf"){ $("loopChk").checked=false; syncMode(); }
+  slot.classList.add("sel");
+}
+function pick(which, rel, url){
+  // 画廊「起」「终」沿用原语义：指向 Wan 跑道首/尾帧
+  if(which==="start"){ pickLane("wan", rel, url); return; }
+  S.end=rel;
+  const img=$("imgEnd"), slot=$("slotEnd"), empty=$("emptyEnd");
+  img.src=url; img.classList.remove("hidden"); empty.classList.add("hidden");
+  slot.classList.add("selend");
+  if(S.modes.wan==="flf"){ $("loopChk").checked=false; syncMode(); }
+}
+
+/* ---- B4-UI：图像 → 视频一键接力（只填槽 + 定位 + 提示，绝不自动提交）---- */
+function sendToVideo(lane, rel, url){
+  if(!LANE_SLOT[lane]) return;
+  pickLane(lane, rel, url);
+  gotoLane(lane);
+  const names={h3:"H3 原声", anim:"Animate 动作迁移", wan:"Wan 循环"};
+  showToast("已送入「"+names[lane]+"」参考图槽："+rel+"（未提交，请检查参数后手动生成）");
 }
 
 function uploadTo(which){
-  const inp=$("filePick"); inp.value="";
+  const inp=$("filePick"); inp.value=""; inp.accept="image/*";
   inp.onchange=async()=>{
     const f=inp.files[0]; if(!f) return;
     try{
@@ -476,13 +882,28 @@ function uploadTo(which){
   };
   inp.click();
 }
+function uploadToLane(lane){
+  const inp=$("filePick"); inp.value=""; inp.accept="image/*";
+  inp.onchange=async()=>{
+    const f=inp.files[0]; if(!f) return;
+    try{
+      const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f});
+      if(!r.ok) throw new Error(await r.text());
+      const d=await r.json();
+      pickLane(lane, d.rel, d.url);
+    }catch(e){ alert("上传失败："+e.message); }
+  };
+  inp.click();
+}
 
 function applyPreset(){
   const id=$("preset").value; if(!id) return;
   const p=S.presets.find(x=>x.id===id); if(!p) return;
-  if(p.lora) $("lora").value=p.lora;
+  if(p.lora){ $("lora").value=p.lora; $("i2iLora").value=p.lora; }
   $("strength").value=p.strength; $("sv").textContent=p.strength;
+  $("i2iStrength").value=p.strength; $("i2iSv").textContent=p.strength;
   $("pos").value=p.positive; $("neg").value=p.negative;
+  $("i2iPos").value=p.positive; $("i2iNeg").value=p.negative;
   S.checkpoint=p.checkpoint;
   $("preset").value="";
 }
@@ -494,12 +915,13 @@ function pickDriver(){
   setupCrop((S.drivers||[]).find(d=>d.name===v));
 }
 
-/* ---- Animate crop_x 滑块 + 后端真实裁切预览 ---- */
+/* ---- Animate crop_x 滑块 + 后端真实裁切预览（原逻辑保留）---- */
 let _cropTimer=null, _cropCtrl=null, _cropURL=null;
 const CROP_W=512, CROP_H=896;
 
 function hideCrop(){
   $("cropWrap").classList.add("hidden");
+  $("cropHint").classList.remove("hidden");
   if(_cropTimer){ clearTimeout(_cropTimer); _cropTimer=null; }
   if(_cropCtrl){ _cropCtrl.abort(); _cropCtrl=null; }
 }
@@ -512,6 +934,7 @@ function setupCrop(d){
   $("cropMax").textContent = max;
   $("cropVal").textContent = def + " px";
   $("cropWrap").classList.remove("hidden");
+  $("cropHint").classList.add("hidden");
   requestCropPreview();
 }
 
@@ -585,6 +1008,7 @@ async function dubVideo(name){
   }catch(e){ alert("提交失败："+e.message); }
 }
 
+/* ---- 提交入口（请求体与原有语义一致；防抖 S.busy 全局闸门保留）---- */
 async function genKeyframes(){
   if(S.busy) return;
   S.busy=true; $("btnA").disabled=true; $("btnA").textContent="抽卡中…";
@@ -599,15 +1023,17 @@ async function genKeyframes(){
   }catch(e){ alert("提交失败："+e.message); resetBtns(); }
 }
 
-async function genVideo(){
+async function genVideo(lane){
   if(S.busy) return;
-  const p=S.paradigm;
-  const body={ paradigm:p, prompt:$("motion").value, negative:$("neg").value,
-               seed:$("seedB").value?+$("seedB").value:null };
+  const p = lane==="wan" ? S.modes.wan : lane==="h3" ? S.modes.h3 : "animate";
+  const ids = LANE_VIDEO_IDS[lane];
+  const body={ paradigm:p, prompt:$(ids.motion).value, negative:$(ids.neg).value,
+               seed:$(ids.seed).value?+$(ids.seed).value:null };
   if(p==="t2v"){ body.width=+$("t2vW").value; body.height=+$("t2vH").value; body.length=+$("t2vL").value; }
   else{
-    if(!S.start){ alert("请先选或上传一张图"); return; }
-    body.image_rel=S.start;
+    const start=S.starts[lane];
+    if(!start){ alert("请先选或上传一张图"); return; }
+    body.image_rel=start;
     if(p==="flf"){
       const loop=$("loopChk").checked;
       body.mode=loop?"loop":"transition";
@@ -626,7 +1052,7 @@ async function genVideo(){
       body.sound=$("h3Sound").value;
     }
   }
-  S.busy=true; $("btnB").disabled=true; $("btnB").textContent="生成中…";
+  S.busy=true; $(ids.btn).disabled=true; $(ids.btn).textContent="生成中…";
   try{ await api("/api/video", body); }
   catch(e){ alert("提交失败："+e.message); resetBtns(); }
 }
@@ -634,7 +1060,9 @@ async function genVideo(){
 function resetBtns(){
   S.busy=false;
   $("btnA").disabled=false; $("btnA").textContent="开始抽卡";
-  $("btnB").disabled=false; $("btnB").textContent=BTN[S.paradigm]||"生成";
+  $("btnB").disabled=false; $("btnB").textContent=BTN[S.modes.wan]||"生成";
+  $("btnH3").disabled=false; $("btnH3").textContent=BTN[S.modes.h3]||"生成原声视频";
+  $("btnAnim").disabled=false; $("btnAnim").textContent="生成动作视频";
   const b=$("btnI2I"); if(b){ b.disabled=false; b.textContent="开始改图"; }
   const q=$("btnQwen"); if(q){ q.disabled=false; q.textContent="生成 Qwen 编辑"; }
   S.qwenBusy=false;
@@ -649,7 +1077,7 @@ function sendToI2I(rel, url){
   $("denoise").value = 0.45;
   $("dnVal").textContent = "0.45";
   $("refSlot").classList.add("sel");
-  $("refSlot").scrollIntoView({block:"center", behavior:"smooth"});
+  gotoLane("i2i");
 }
 
 async function genI2I(){
@@ -657,11 +1085,11 @@ async function genI2I(){
   if(!S.ref){ alert("请先选参考原图：在「关键帧图库」悬停任意图片，点「发送至改图」"); return; }
   const body = {
     image_rel: S.ref.rel,
-    prompt: $("pos").value, negative: $("neg").value,
-    lora: $("lora").value, strength: +$("strength").value,
+    prompt: $("i2iPos").value, negative: $("i2iNeg").value,
+    lora: $("i2iLora").value, strength: +$("i2iStrength").value,
     checkpoint: S.checkpoint||null,
-    seed: $("seedA").value ? +$("seedA").value : null,
-    steps: +$("steps").value, cfg: +$("cfg").value,
+    seed: $("i2iSeed").value ? +$("i2iSeed").value : null,
+    steps: +$("i2iSteps").value, cfg: +$("i2iCfg").value,
     denoise: +$("denoise").value
   };
   S.busy=true; $("btnI2I").disabled=true; $("btnI2I").textContent="改图中…";
@@ -669,18 +1097,17 @@ async function genI2I(){
   catch(e){ alert("提交失败："+e.message); resetBtns(); }
 }
 
-/* ---- B4-2 Qwen2.1 指令编辑（独立引擎，参数完全独立于上方 SDXL 面板）---- */
+/* ---- B4-2 Qwen2.1 指令编辑（独立引擎，参数完全独立于 SDXL 跑道）---- */
 async function loadQwenMeta(){
   try{
     const m = await api("/api/qwen_edit/meta");
     S.qwenMeta = m;
     $("qwenEngine").textContent = m.bindings_ok && m.components_ok
       ? (m.label + " · 就绪") : (m.label + " · 不可用");
-    $("qwenEngine").className = "text-xs " + (m.bindings_ok && m.components_ok ? "text-emerald-400/80" : "text-rose-400/80");
+    $("qwenEngine").className = "text-[11px] " + (m.bindings_ok && m.components_ok ? "text-emerald-400/80" : "text-rose-400/80");
     const d = m.defaults || {};
     if(d.steps != null) $("qwenSteps").value = d.steps;
     if(d.cfg != null) $("qwenCfg").value = d.cfg;
-    if(d.sampler_name) $("qwenSamplerTxt") && ($("qwenSamplerTxt").textContent = d.sampler_name);
     $("qwenLora").textContent = m.lora_supported ? (m.qwen_loras.join(" / ") || "无") : "本工作流未接入（不暴露选择）";
     if(!m.components_ok || !m.bindings_ok){
       $("qwenLora").textContent = "引擎不可用：" + (m.bindings_error || JSON.stringify(m.components_error));
@@ -688,7 +1115,7 @@ async function loadQwenMeta(){
     return m;
   }catch(e){
     $("qwenEngine").textContent = "元信息读取失败";
-    $("qwenEngine").className = "text-xs text-rose-400/80";
+    $("qwenEngine").className = "text-[11px] text-rose-400/80";
     return null;
   }
 }
@@ -701,7 +1128,7 @@ function sendToQwen(rel, url){
   $("qwenEmpty").classList.add("hidden");
   $("qwenSlot").classList.add("sel");
   $("qwenTask").textContent = "原图已带入：" + rel + "（尚未提交）";
-  $("qwenPanel").scrollIntoView({block:"start", behavior:"smooth"});
+  gotoLane("qwen");
   if(!$("qwenInstr").value.trim()) $("qwenInstr").focus();
 }
 
@@ -741,7 +1168,7 @@ async function genQwen(){
 }
 
 function qwenTick(s){
-  // 只反映 Qwen 自己的任务，不干扰 SDXL 任务的按钮复位
+  // 只反映 Qwen 自己的任务，不干扰其他跑道的按钮复位
   if(!S.qwenTaskId || !s || s.task_id !== S.qwenTaskId) return;
   $("qwenStage").textContent = s.error ? ("失败：" + s.error) : (s.stage || s.status || "—");
   if(s.status === "done" || s.status === "error"){
@@ -752,14 +1179,188 @@ function qwenTick(s){
   }
 }
 
-function renderStatus(s){  $("pill").textContent = s.status==="running"?"运行中":s.status==="done"?"已完成":s.status==="error"?"失败":"空闲";
+/* ---- B4-UI：提示词助手（只填提示词，绝不触发生成接口）---- */
+function assistChip(wf, text){
+  $("assistIntent_"+wf).value = text;
+  $("assistIntent_"+wf).focus();
+}
+function assistMsg(wf, msg){ $("assistMsg_"+wf).textContent = msg; }
+
+async function assistGen(wf){
+  const intent = $("assistIntent_"+wf).value.trim();
+  if(!intent){ assistMsg(wf, "请先输入意图或点快捷场景词。"); return; }
+  const btn = $("assistBtn_"+wf);
+  if(btn.disabled) return;
+  btn.disabled = true; btn.textContent = "生成中…";
+  const body = { workflow_type: wf, user_input: intent, provider: "auto" };
+  if(wf==="sdxl_i2i") body.edit_scope = $("assistScope").value;
+  const ref = wf==="sdxl_i2i" ? (S.ref&&S.ref.rel) : wf==="qwen_edit" ? (S.qwen&&S.qwen.rel) : null;
+  if(ref) body.ref_image = ref;
+  try{
+    const r = await api("/api/prompt/assist", body);
+    S.assist[wf] = r;
+    const targets = ASSIST_TARGETS[wf];
+    let preview = "";
+    for(const [f,id] of Object.entries(targets)){
+      if(r[f]!=null && r[f]!=="") preview += "【"+f+" → #"+id+"】\n"+r[f]+"\n\n";
+    }
+    if(r.notes) preview += "说明："+r.notes;
+    $("assistPrevText_"+wf).textContent = preview.trim();
+    $("assistPrev_"+wf).classList.remove("hidden");
+    const allEmpty = Object.values(targets).every(id=>!$(id).value.trim());
+    if(allEmpty){
+      assistApply(wf);
+      assistMsg(wf, "目标字段为空，已直接填充（provider="+(r.provider||"offline")+"）。可继续编辑。");
+    }else{
+      assistMsg(wf, "已有内容：以上为预览，点「应用 / 替换」才会覆盖，可撤销（provider="+(r.provider||"offline")+"）。");
+    }
+  }catch(e){
+    assistMsg(wf, "助手失败："+e.message+"（原有提示词与图片未改动）");
+  }
+  btn.disabled = false; btn.textContent = "✨ 生成提示词";
+}
+
+function assistApply(wf){
+  const r = S.assist[wf]; if(!r) return;
+  const targets = ASSIST_TARGETS[wf];
+  const undo = {}; let changed = false;
+  for(const [f,id] of Object.entries(targets)){
+    const v = r[f]; if(v==null || v==="") continue;
+    const el = $(id); undo[id] = el.value; el.value = v; changed = true;
+  }
+  if(changed){
+    S.assistUndo[wf] = undo;
+    $("assistUndo_"+wf).classList.remove("hidden");
+    assistMsg(wf, "已应用到提示词字段。生成仍需点击本跑道的生成按钮。");
+  }
+}
+
+function assistUndo(wf){
+  const undo = S.assistUndo[wf]; if(!undo) return;
+  for(const [id,v] of Object.entries(undo)) $(id).value = v;
+  delete S.assistUndo[wf];
+  $("assistUndo_"+wf).classList.add("hidden");
+  assistMsg(wf, "已恢复应用前的原文。");
+}
+
+function assistClose(wf){ $("assistPrev_"+wf).classList.add("hidden"); }
+
+/* ---- B2 状态与跑道状态（只读 /api/tasks + 既有 WS，绝不修改队列）---- */
+function laneOf(t){
+  if(!t) return null;
+  if(t.kind==="keyframe") return t.paradigm==="i2i" ? "i2i" : t.paradigm==="qwen_edit" ? "qwen" : "t2i";
+  if(t.kind==="video"){
+    if(t.paradigm==="animate") return "anim";
+    if(t.paradigm==="h3"||t.paradigm==="ref2v") return "h3";
+    return "wan";
+  }
+  return null;   // dub 等：只在画廊/全局展示
+}
+
+const BADGE = {
+  queued:["排队中","bg-amber-600/20 text-amber-300"],
+  submitting:["提交中","bg-indigo-600/20 text-indigo-300"],
+  submitted:["已提交","bg-indigo-600/20 text-indigo-300"],
+  running:["运行中","bg-indigo-600/20 text-indigo-300"],
+  muxing:["混流中","bg-indigo-600/20 text-indigo-300"],
+  succeeded:["完成","bg-emerald-600/20 text-emerald-300"],
+  failed:["失败","bg-rose-600/20 text-rose-300"],
+  canceled:["已取消","bg-slate-700 text-slate-300"],
+  orphaned:["结果待确认","bg-rose-600/20 text-rose-300"],
+  unknown_unreachable:["状态未知","bg-rose-600/20 text-rose-300"]
+};
+
+function renderLaneTask(l, t){
+  const ids = LANE_IDS[l];
+  const badge = $(ids.status);
+  if(!t){
+    badge.textContent="空闲"; badge.className="badge bg-slate-800 text-slate-400 cursor-pointer";
+    return;
+  }
+  const [label, cls] = BADGE[t.status]||[t.status,"bg-slate-800 text-slate-400"];
+  badge.textContent=label; badge.className="badge "+cls+" cursor-pointer";
+  $(ids.stage).textContent = t.error ? ("失败："+t.error) : (t.stage||"—");
+  $(ids.bar).style.width = (t.status==="succeeded"?100:pctFor(t.stage))+"%";
+  $(ids.task).textContent = "task "+t.task_id.slice(0,8)+" · "+(t.paradigm||t.kind);
+  if(t.status==="succeeded"){
+    let outs=[]; try{ outs=JSON.parse(t.outputs_json||"[]"); }catch(e){}
+    const o=outs[0];
+    if(o && o.filename){
+      const rel=(o.subfolder?o.subfolder+"/":"")+o.filename;
+      const url="/media/"+rel.split("/").map(encodeURIComponent).join("/");
+      if(l==="t2i"||l==="i2i"||l==="qwen"){
+        $(ids.out).innerHTML = `
+          <div class="thumb rounded-lg overflow-hidden group relative">
+            <img src="${url}" class="w-full aspect-[480/832] object-cover" loading="lazy" />
+          </div>
+          <div class="flex flex-wrap gap-1 mt-1">
+            <button class="relay-btn" onclick="sendToI2I('${rel}','${url}')">发送至改图</button>
+            <button class="relay-btn" onclick="sendToQwen('${rel}','${url}')">发送至 Qwen</button>
+            <button class="relay-btn" onclick="sendToVideo('h3','${rel}','${url}')">→ H3 原声</button>
+            <button class="relay-btn" onclick="sendToVideo('anim','${rel}','${url}')">→ Animate</button>
+            <button class="relay-btn" onclick="sendToVideo('wan','${rel}','${url}')">→ Wan 循环</button>
+          </div>`;
+      }else{
+        $(ids.out).innerHTML = `
+          <video src="${url}" loop muted autoplay playsinline controls class="w-full rounded-lg bg-black aspect-[480/832] object-cover"></video>
+          <div class="flex gap-1 mt-1">
+            <button class="relay-btn" onclick="reveal('${o.filename}')">定位</button>
+            <button class="relay-btn" onclick="dubVideo('${o.filename}')">配音</button>
+          </div>`;
+      }
+    }
+  }
+}
+
+let _lastTerminal = null;
+async function pollTasks(){
+  let d;
+  try{ d = await api("/api/tasks?limit=30"); }
+  catch(e){
+    $("b2State").textContent="B2 队列：不可达";
+    $("b2State").className="badge bg-rose-600/20 text-rose-300 cursor-pointer";
+    return;
+  }
+  const items = d.items||[];
+  const running = items.filter(t=>["submitting","submitted","running","muxing"].includes(t.status)).length;
+  const queued = items.filter(t=>t.status==="queued").length;
+  $("b2Running").textContent = running;
+  $("b2Queued").textContent = queued;
+  const st = $("b2State");
+  if(running){ st.textContent="B2 队列：运行中"; st.className="badge bg-indigo-600/20 text-indigo-300 cursor-pointer"; }
+  else if(queued){ st.textContent="B2 队列：排队 "+queued; st.className="badge bg-amber-600/20 text-amber-300 cursor-pointer"; }
+  else { st.textContent="B2 队列：空闲"; st.className="badge bg-emerald-600/20 text-emerald-300 cursor-pointer"; }
+  S.laneTasks = {};
+  for(const t of items){
+    const l = laneOf(t);
+    if(l && (!S.laneTasks[l] || t.created_at > S.laneTasks[l].created_at)) S.laneTasks[l]=t;
+  }
+  for(const l of LANES) renderLaneTask(l, S.laneTasks[l]);
+  const term = items.find(t=>TERMINAL.includes(t.status));
+  if(term && term.task_id !== _lastTerminal){
+    if(_lastTerminal !== null){
+      resetBtns();
+      loadKeyframes().catch(()=>{});
+      loadVideos().catch(()=>{});
+    }
+    _lastTerminal = term.task_id;
+  }
+  if(!running && !queued && S.busy) resetBtns();
+}
+
+function renderStatus(s){
+  $("pill").textContent = s.status==="running"?"运行中":s.status==="done"?"已完成":s.status==="error"?"失败":"空闲";
   $("pill").className = "px-3 py-1 rounded-full text-xs " + (
     s.status==="running"?"bg-indigo-600/20 text-indigo-300":
     s.status==="done"?"bg-emerald-600/20 text-emerald-300":
     s.status==="error"?"bg-rose-600/20 text-rose-300":"bg-slate-800 text-slate-400");
-  $("stage").textContent = s.error ? ("失败："+s.error) : (s.stage||"空闲");
-  $("bar").style.width = pctFor(s.stage)+"%";
-  $("elapsed").textContent = s.elapsed ? s.elapsed.toFixed(0)+" s" : "";
+  const l = laneOf(s);
+  if(l){
+    const ids = LANE_IDS[l];
+    $(ids.stage).textContent = s.error ? ("失败："+s.error) : (s.stage||"空闲");
+    $(ids.bar).style.width = pctFor(s.stage)+"%";
+    if(ids.elapsed) $(ids.elapsed).textContent = s.elapsed ? s.elapsed.toFixed(0)+" s" : "";
+  }
   if((s.status==="done"||s.status==="error") && S.lastStatus==="running"){
     resetBtns();
     if(s.kind==="keyframe") loadKeyframes();
