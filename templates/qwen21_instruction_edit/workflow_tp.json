@@ -1,0 +1,175 @@
+{
+  "engine": "qwen21_instruction_edit",
+  "engine_label": "Qwen2.1 指令编辑",
+  "family": "qwen_image_2.1",
+  "base_model": "qwen_image_2.1_int8_convrot",
+  "kind": "image_edit",
+  "paradigm": "qwen_edit",
+  "task_kind": "keyframe",
+  "description": "Qwen-Image 2.1 Base 自然语言指令编辑。原图 + 一句指令 → 在保留身份/发型/服装/画风/构图的前提下改表情、背景、动作。由源工作流 qwen21_edit.json 派生，节点结构逐字沿用。",
+  "source_workflow": "C:\\Users\\Administrator\\.dsh\\skills\\local-media-gen\\assets\\qwen21_edit.json",
+
+  "components": {
+    "unet": {
+      "node_role": "components_loader",
+      "input": "unet_name",
+      "file": "qwen_image_2.1_int8_convrot.safetensors",
+      "dir": "G:\\Comfy-Desktop\\ComfyUI-Shared\\models\\diffusion_models",
+      "combo": ["QwenImageModelLoader", "unet_name"]
+    },
+    "clip": {
+      "node_role": "components_loader",
+      "input": "clip_name",
+      "file": "qwen3vl_8b_int8_convrot.safetensors",
+      "dir": "G:\\Comfy-Desktop\\ComfyUI-Shared\\models\\text_encoders",
+      "combo": ["QwenImageModelLoader", "clip_name"]
+    },
+    "vae": {
+      "node_role": "components_loader",
+      "input": "vae_name",
+      "file": "qwen_image_2.1_vae_bf16.safetensors",
+      "dir": "G:\\Comfy-Desktop\\ComfyUI-Shared\\models\\vae",
+      "combo": ["QwenImageModelLoader", "vae_name"]
+    }
+  },
+
+  "output": {
+    "node_role": "save",
+    "class_type": "SaveImage",
+    "filename_prefix": "Keyframes/Velina_qwen_edit",
+    "subfolder": "Keyframes"
+  },
+
+  "lora": {
+    "supported": false,
+    "reason": "源工作流 qwen21_edit.json 无 LoraLoader 节点；本轮不修改原始工作流结构，因此不暴露 LoRA 选择。",
+    "qwen_candidates": [
+      "qwen21-nsfw-image-edit.safetensors",
+      "chatrlabs-omni-lora-v0.1-bf16.safetensors",
+      "pussyV2.safetensors",
+      "qwen2.1_penisV01_000004956.safetensors",
+      "thesealpacas-nsfw-v2.safetensors",
+      "NSFW Qwen by TheseAlpacas V2.safetensors",
+      "qwen-image-2.1-consistency.safetensors",
+      "elusarcas-qwen2-1-detailer-v1.safetensors",
+      "QI2.1_AnyAngle.safetensors",
+      "Anime2Real _Alpha.safetensors"
+    ],
+    "excluded_missing": [
+      "qwen2_1-femaledVaginus-nsfw-v1_3-fine_L22-31.safetensors",
+      "VNCCS_QI2_PoseStudioV1.1.safetensors"
+    ]
+  },
+
+  "params": {
+    "image_rel": {
+      "type": "image",
+      "required": true,
+      "role": "input_image",
+      "note": "画廊图片相对路径（Keyframes/xxx.png）或 upload:xxx.png"
+    },
+    "instruction": {
+      "type": "text",
+      "required": true,
+      "role": "prompt",
+      "max_len": 2000,
+      "note": "自然语言编辑指令：描述「改成什么」+「保留什么」"
+    },
+    "negative": {
+      "type": "text",
+      "role": "negative_prompt",
+      "max_len": 1000,
+      "default": ""
+    },
+    "seed": {
+      "type": "int",
+      "role": "seed",
+      "min": 0,
+      "max": 18446744073709551615,
+      "default": -1,
+      "random_if_negative": true,
+      "note": "-1 = 每次随机（由 API 生成具体种子后登记到任务记录）"
+    },
+    "steps": {
+      "type": "int",
+      "role": "steps",
+      "min": 4,
+      "max": 60,
+      "default": 20
+    },
+    "cfg": {
+      "type": "float",
+      "role": "cfg",
+      "min": 1.0,
+      "max": 10.0,
+      "default": 2.5
+    },
+    "sampler_name": {
+      "type": "enum",
+      "role": "sampler_name",
+      "default": "er_sde",
+      "note": "取值必须同时存在于 QwenImageKSampler 节点的 combo 中"
+    },
+    "scheduler": {
+      "type": "enum",
+      "role": "scheduler",
+      "default": "beta",
+      "note": "取值必须同时存在于 QwenImageKSampler 节点的 combo 中"
+    },
+    "resolution": {
+      "type": "int",
+      "role": "resolution",
+      "min": 0,
+      "max": 4096,
+      "step": 32,
+      "default": 1024,
+      "note": "参考图送入编码器的缩放边长，0=保持原图"
+    }
+  },
+
+  "expose": ["instruction", "negative", "steps", "cfg", "seed"],
+
+  "ui_defaults": {
+    "steps": 20,
+    "cfg": 2.5,
+    "sampler_name": "er_sde",
+    "scheduler": "beta",
+    "width": 832,
+    "height": 1248,
+    "resolution": 1024
+  },
+
+  "width_height_note": "QwenImageKSampler 本机节点定义**没有** width/height 输入（已由 /object_info 核实）：输出尺寸由原图 + TextEncodeQwenImage21.resolution 决定，固定为源工作流几何。832×1248 是源工作流在 1024px 参考缩放下的已验证输出几何，作为只读展示，禁止伪造 width/height 参数。",
+
+  "bindings": [
+    {"role": "input_image", "class_type": "LoadImageOutput", "inputs": {"key": "image"},
+     "require_inputs": ["image"]},
+    {"role": "input_image_upload", "class_type": "LoadImage", "inputs": {"key": "image"},
+     "require_inputs": ["image"], "allow_absent": true},
+    {"role": "components_loader", "class_type": "QwenImageModelLoader"},
+    {"role": "instruction_encoder", "class_type": "TextEncodeQwenImage21",
+     "inputs": {"clip": "clip", "prompt": "prompt", "negative_prompt": "negative_prompt",
+                "resolution": "resolution", "vae": "vae", "images.image_1": "image"}},
+    {"role": "sampler", "class_type": "QwenImageKSampler",
+     "inputs": {"model": "model", "positive": "positive", "negative": "negative",
+                "latent_image": "latent_image", "seed": "seed", "steps": "steps",
+                "cfg": "cfg", "sampler_name": "sampler_name", "scheduler": "scheduler"}},
+    {"role": "decode", "class_type": "VAEDecode", "inputs": {"samples": "samples", "vae": "vae"}},
+    {"role": "save", "class_type": "SaveImage", "inputs": {"images": "images", "filename_prefix": "filename_prefix"}}
+  ],
+
+  "wiring": [
+    {"from": "components_loader", "output": 0, "to": "sampler", "input": "model"},
+    {"from": "components_loader", "output": 1, "to": "instruction_encoder", "input": "clip"},
+    {"from": "components_loader", "output": 2, "to": "instruction_encoder", "input": "vae"},
+    {"from": "components_loader", "output": 2, "to": "decode", "input": "vae"},
+    {"from": "input_image", "output": 0, "to": "instruction_encoder", "input": "images.image_1"},
+    {"from": "instruction_encoder", "output": 0, "to": "sampler", "input": "positive"},
+    {"from": "instruction_encoder", "output": 1, "to": "sampler", "input": "negative"},
+    {"from": "instruction_encoder", "output": 2, "to": "sampler", "input": "latent_image"},
+    {"from": "sampler", "output": 0, "to": "decode", "input": "samples"},
+    {"from": "decode", "output": 0, "to": "save", "input": "images"}
+  ],
+
+  "output_links": {"save": "images"}
+}

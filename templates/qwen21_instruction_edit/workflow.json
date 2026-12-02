@@ -1,0 +1,63 @@
+{
+  "1": {
+    "class_type": "QwenImageModelLoader",
+    "_meta": {"title": "Qwen2.1 组件加载"},
+    "inputs": {
+      "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+      "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "LoadImageOutput",
+    "_meta": {"title": "编辑原图"},
+    "inputs": {
+      "image": ""
+    }
+  },
+  "3": {
+    "class_type": "TextEncodeQwenImage21",
+    "_meta": {"title": "编辑指令编码"},
+    "inputs": {
+      "clip": ["1", 1],
+      "prompt": "",
+      "negative_prompt": "",
+      "resolution": 1024,
+      "vae": ["1", 2],
+      "images.image_1": ["2", 0]
+    }
+  },
+  "4": {
+    "class_type": "QwenImageKSampler",
+    "_meta": {"title": "指令编辑采样"},
+    "inputs": {
+      "model": ["1", 0],
+      "positive": ["3", 0],
+      "negative": ["3", 1],
+      "latent_image": ["3", 2],
+      "seed": 0,
+      "steps": 20,
+      "cfg": 2.5,
+      "sampler_name": "er_sde",
+      "scheduler": "beta",
+      "denoise": 1.0,
+      "denoise_mode": "comfy"
+    }
+  },
+  "5": {
+    "class_type": "VAEDecode",
+    "_meta": {"title": "VAE 解码"},
+    "inputs": {
+      "samples": ["4", 0],
+      "vae": ["1", 2]
+    }
+  },
+  "6": {
+    "class_type": "SaveImage",
+    "_meta": {"title": "保存编辑结果"},
+    "inputs": {
+      "images": ["5", 0],
+      "filename_prefix": "Keyframes/Velina_qwen_edit"
+    }
+  }
+}

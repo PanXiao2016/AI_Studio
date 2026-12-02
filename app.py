@@ -46,6 +46,10 @@ INPUT_ROOT = r"G:\Comfy-Desktop\ComfyUI-Shared\input"
 TPL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
 TPL_ANIMATE = os.path.join(TPL_DIR, "animate_wan2.json")
 TPL_I2I = os.path.join(TPL_DIR, "keyframe_i2i.json")
+# ---- B4-2 Qwen-Image-2.1 Base 指令编辑（独立引擎，模板与组件与 SDXL 完全隔离）----
+QWEN_DIR = os.path.join(TPL_DIR, "qwen21_instruction_edit")
+TPL_QWEN_WF = os.path.join(QWEN_DIR, "workflow.json")
+TPL_QWEN_TP = os.path.join(QWEN_DIR, "workflow_tp.json")
 TPL_H3 = os.path.join(TPL_DIR, "h3_i2v_audio.json")
 TPL_DUB = os.path.join(TPL_DIR, "mmaudio_v2a_api.json")
 MUX_PS1 = os.path.join(TPL_DIR, "mmaudio_mux.ps1")
@@ -95,9 +99,13 @@ STAGES_DUB = {"1": "读取视频", "2": "加载音频模型", "3": "加载特征
               "4": "音频采样", "5": "保存音轨"}
 STAGES_H3 = {"200": "读取首帧", "128": "文本编码", "131": "音画潜变量", "124": "调度",
              "125": "音画同步采样", "122": "视频解码", "121": "音频解码", "142": "封装 MP4"}
+# B4-2：Qwen 指令编辑的执行阶段（按角色标签登记；节点 ID 在任务入队时由绑定解析结果填充）
+STAGES_QWEN = {}
 
 
 def stage_table(kind, paradigm):
+    if kind == "keyframe" and paradigm == "qwen_edit":
+        return STAGES_QWEN
     if kind == "keyframe":
         return STAGES_A
     if kind == "dub":
@@ -1779,9 +1787,476 @@ def gen_video(req: VideoReq):
                         workflow_id="WF_B", seed=seed)
 
 
+# ============================================================================
+# B4-2：Qwen-Image-2.1 Base 指令编辑引擎
+#
+# 隔离边界：
+#   * 自己的模板目录 templates/qwen21_instruction_edit/（workflow.json + workflow_tp.json）
+#   * 自己的组件：UNET / VAE / TextEncoder 硬绑定在模板里，不进用户参数
+#   * 自己的参数表：不继承 SDXL 的 denoise / checkpoint / lora / FaceDetailer
+#   * 入队仍走 enqueue_task + B2 单 Worker，未新增任何提交通道
+# 节点定位完全声明式（按 class_type + 角色标签），不出现任何写死节点 ID 的匹配逻辑。
+# ============================================================================
+
+class QwenBindingError(Exception):
+    """模板/工作流绑定失败：节点无法唯一定位、类型不符或缺少输入字段。"""
+
+
+QWEN_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+# 前端可改参数（由 /api/qwen_edit/meta 暴露给 UI）；sampler/scheduler 虽不在可编辑列表，
+# 但仍是模板声明的合法参数，可经 API 显式覆盖，且必须通过节点 combo 校验。
+QWEN_EDITABLE = ("instruction", "negative", "steps", "cfg", "seed")
+QWEN_OPTIONAL_WIDGETS = ("sampler_name", "scheduler", "resolution")
+
+# —— 模板读取缓存（只读、进程内；仅按文件路径缓存，不跨引擎共享参数）——
+_TPL_CACHE = {}
+_TPL_LOCK = threading.Lock()
+
+
+def load_engine_template(workflow_path, tp_path):
+    """读取并缓存一份引擎模板；返回 (workflow, spec)。"""
+    with _TPL_LOCK:
+        hit = _TPL_CACHE.get((workflow_path, tp_path))
+        if hit is not None:
+            return hit
+        try:
+            with open(workflow_path, encoding="utf-8") as f:
+                wf = json.load(f)
+            with open(tp_path, encoding="utf-8") as f:
+                spec = json.load(f)
+        except (OSError, ValueError) as e:
+            raise QwenBindingError(f"模板读取失败: {type(e).__name__}: {e}") from e
+        _TPL_CACHE[(workflow_path, tp_path)] = (wf, spec)
+        return wf, spec
+
+
+def _node_role(node):
+    """角色标签取自模板的 _meta.title 前缀（「指令编辑采样·主」→「指令编辑采样」）。"""
+    title = ((node.get("_meta") or {}).get("title") or "")
+    return title.split("·")[0].split("|")[0].strip()
+
+
+def resolve_role(workflow, decl):
+    """按声明逐条定位唯一目标节点。
+
+    decl 至少包含 class_type；可选 role_tag（角色标签）、require_inputs（必须有这些字段）。
+    命中 0 个 → role_not_found；命中 >1 个且未用 role_tag 消歧 → role_ambiguous。
+    """
+    role = decl.get("role") or decl.get("class_type")
+    ct = decl.get("class_type")
+    if not ct:
+        raise QwenBindingError(f"绑定声明缺少 class_type: {role}")
+    hits = [nid for nid, n in workflow.items()
+            if isinstance(n, dict) and n.get("class_type") == ct]
+    if not hits:
+        if decl.get("allow_absent"):
+            # 别名形态声明：本模板工作流不含该节点，合法性由 apply_qwen_bindings 的替换校验保证
+            return None, None
+        raise QwenBindingError(f"role_not_found：工作流中不存在 class_type={ct}（角色 {role}）")
+    tag = decl.get("role_tag")
+    if tag:
+        tagged = [nid for nid in hits if _node_role(workflow[nid]) == tag]
+        if not tagged:
+            raise QwenBindingError(
+                f"role_not_found：class_type={ct} 中无角色标签「{tag}」（角色 {role}）")
+        hits = tagged
+    if len(hits) > 1:
+        raise QwenBindingError(
+            f"role_ambiguous：class_type={ct} 命中 {len(hits)} 个节点且未用角色标签消歧（角色 {role}）")
+    nid = hits[0]
+    node = workflow[nid]
+    inputs = node.get("inputs") or {}
+    for name in (decl.get("require_inputs") or []):
+        if name not in inputs:
+            raise QwenBindingError(f"missing_input：角色 {role} 的节点缺少字段 {name}")
+    return nid, node
+
+
+def resolve_bindings(workflow, spec):
+    """把 spec['bindings'] + spec['wiring'] 解析成运行时映射；任一不满足即抛错。
+
+    role 是宿主角色（有 wiring 指向它）；不带 wiring 的声明是**别名声明**，
+    只用于登记同类节点的另一种形态（如 LoadImage 上传图），解析到同一节点即为自洽。
+    """
+    role_nid, nodes = {}, {}
+    for decl in (spec.get("bindings") or []):
+        nid, node = resolve_role(workflow, decl)
+        role = decl.get("role")
+        if not role:
+            raise QwenBindingError("绑定声明缺少 role")
+        if role in role_nid:
+            raise QwenBindingError(f"role_duplicate：角色 {role} 重复声明")
+        if nid is not None and workflow[nid].get("class_type") != decl["class_type"]:
+            raise QwenBindingError(f"role_node_mismatch：角色 {role}")
+        role_nid[role] = nid
+        nodes[role] = node
+    for comp_key, comp in (spec.get("components") or {}).items():
+        if comp.get("node_role") not in role_nid:
+            raise QwenBindingError(f"组件 {comp_key} 指向未声明的角色 {comp.get('node_role')}")
+        if comp.get("input") not in (nodes[comp["node_role"]].get("inputs") or {}):
+            raise QwenBindingError(
+                f"missing_input：组件 {comp_key} 需要字段 {comp.get('input')}，"
+                f"节点 {role_nid[comp['node_role']]} 不存在该字段")
+    # 只有作为连线两端的角色才是「宿主角色」；别名声明不参与连线
+    host_roles = set()
+    for w in (spec.get("wiring") or []):
+        host_roles.add(w.get("from"))
+        host_roles.add(w.get("to"))
+    for role in host_roles:
+        if role_nid.get(role) is None:
+            raise QwenBindingError(f"wiring 引用了未落位的角色: {role}")
+    # 连线必须与模板中的实际连线完全一致（源节点 ID + 输出口 + 目标字段）
+    for w in (spec.get("wiring") or []):
+        src_role, dst_role = w.get("from"), w.get("to")
+        want = [role_nid[src_role], int(w.get("output"))]
+        have = (nodes[dst_role].get("inputs") or {}).get(w.get("input"))
+        if have != want:
+            raise QwenBindingError(
+                f"wiring_mismatch：{dst_role}.{w.get('input')} 模板内为 {have}，声明要求 {want}")
+    return role_nid
+
+
+def check_components(spec, oi):
+    """组件存在性：文件必须在盘上，且必须在 ComfyUI 对应 loader combo 中可选。"""
+    missing = []
+    for key, comp in (spec.get("components") or {}).items():
+        f = comp.get("file")
+        if not f:
+            missing.append(f"{key}:file_unspecified")
+            continue
+        p = os.path.join(comp.get("dir") or "", f)
+        if not comp.get("dir") or not os.path.isfile(p):
+            missing.append(f"{key}:file_missing")
+            continue
+        cls, field = (comp.get("combo") or [None, None])
+        try:
+            combo = oi[cls]["input"]["required"][field][0]
+        except Exception:
+            missing.append(f"{key}:loader_unavailable")
+            continue
+        if f not in combo:
+            missing.append(f"{key}:not_in_loader_combo")
+    if missing:
+        detail = ", ".join(missing)
+        raise HTTPException(409, {"reason": "qwen_component_missing",
+                                  "missing": missing,
+                                  "detail": f"Qwen 组件校验失败（不做自动替换）：{detail}"})
+
+
+def _qwen_param_specs(spec, with_optional=False):
+    """取声明式参数表。默认只取前端可改项；with_optional 时并入模板声明的高级项。"""
+    names = QWEN_EDITABLE + (QWEN_OPTIONAL_WIDGETS if with_optional else ())
+    out = {}
+    for name in names:
+        p = (spec.get("params") or {}).get(name)
+        if isinstance(p, dict):
+            out[name] = p
+    return out
+
+
+def validate_qwen_params(spec, req_dict):
+    """白名单 + 类型 + 范围校验；未知字段一律拒绝。返回规范化后的参数。
+
+    校验集合覆盖模板声明的全部参数（含 sampler/scheduler/resolution），
+    因此任何被接受的字段都会被写入工作流，不会被静默吞掉。
+    """
+    specs = _qwen_param_specs(spec, with_optional=True)
+    declared = spec.get("params") or {}
+    # image_rel 由 _qwen_input_image 单独校验（不是节点 widget），其余未声明的键一律拒绝
+    unknown = sorted(set(req_dict) - set(declared))
+    if unknown:
+        raise HTTPException(400, {"reason": "qwen_param_not_allowed",
+                                  "unknown": unknown,
+                                  "detail": f"Qwen 引擎不接受参数: {', '.join(unknown)}"})
+    clean = {}
+    for name, p in specs.items():
+        typ = p.get("type")
+        val = req_dict.get(name)
+        if typ == "text":
+            s = "" if val is None else str(val)
+            if not s.strip() and p.get("required"):
+                raise HTTPException(400, {"reason": "qwen_instruction_empty",
+                                          "detail": "编辑指令不能为空"})
+            ml = int(p.get("max_len") or 0)
+            if ml and len(s) > ml:
+                raise HTTPException(400, {"reason": "qwen_param_out_of_range",
+                                          "detail": f"{name} 超长（上限 {ml}）"})
+            clean[name] = s
+        elif typ == "int":
+            if isinstance(val, bool) or (val is not None and not isinstance(val, int)):
+                raise HTTPException(400, {"reason": "qwen_param_type",
+                                          "detail": f"{name} 必须是整数"})
+            if val is None:
+                val = p.get("default")
+            # 负值仅对声明了 -1 语义的字段（seed）合法：表示每次随机，由调用方生成
+            if val < 0 and not p.get("random_if_negative"):
+                raise HTTPException(400, {"reason": "qwen_param_out_of_range",
+                                          "detail": f"{name}={val} < {p.get('min')}"})
+            if val < 0:
+                clean[name] = val
+                continue
+            if p.get("min") is not None and val < p["min"]:
+                raise HTTPException(400, {"reason": "qwen_param_out_of_range",
+                                          "detail": f"{name}={val} < {p['min']}"})
+            if p.get("max") is not None and val > p["max"]:
+                raise HTTPException(400, {"reason": "qwen_param_out_of_range",
+                                          "detail": f"{name}={val} > {p['max']}"})
+            clean[name] = int(val)
+        elif typ == "float":
+            if isinstance(val, bool) or (val is not None and not isinstance(val, (int, float))):
+                raise HTTPException(400, {"reason": "qwen_param_type",
+                                          "detail": f"{name} 必须是数值"})
+            if val is None:
+                val = p.get("default")
+            if p.get("min") is not None and val < p["min"]:
+                raise HTTPException(400, {"reason": "qwen_param_out_of_range",
+                                          "detail": f"{name}={val} < {p['min']}"})
+            if p.get("max") is not None and val > p["max"]:
+                raise HTTPException(400, {"reason": "qwen_param_out_of_range",
+                                          "detail": f"{name}={val} > {p['max']}"})
+            clean[name] = float(val)
+        elif typ == "enum":
+            if val is None:
+                val = p.get("default")
+            clean[name] = str(val)
+    return clean
+
+
+def apply_qwen_bindings(workflow, spec, role_nid, values, oi, image_decl=None):
+    """把参数值写入声明式绑定解析出的节点字段；sampler/scheduler 必须通过 combo 校验。
+
+    image_decl 为空时，原图节点按模板里的固定声明（LoadImageOutput）落位；
+    传入别名声明（LoadImage 上传图）时，图片节点整体替换为该声明，其余角色不变。
+    """
+    wf = json.loads(json.dumps(workflow))          # 深拷贝：绝不改模板缓存
+    img_role = "input_image"
+    if image_decl is not None:
+        img_role = image_decl.get("role") or img_role
+        if role_nid.get(img_role) is None:
+            # 别名形态：只在内存里把原图角色指向同一个节点位置，并换成声明的节点类型
+            base_role = next(r for r, nid in role_nid.items()
+                             if nid is not None and img_role != r
+                             and r.startswith("input_image"))
+            role_nid = dict(role_nid)
+            role_nid[img_role] = role_nid[base_role]
+            wf[role_nid[img_role]] = {"class_type": image_decl["class_type"],
+                                      "inputs": {image_decl["inputs"]["key"]: ""}}
+    specs = _qwen_param_specs(spec, with_optional=True)
+    for name, val in values.items():
+        role = (specs.get(name) or {}).get("role")
+        if not role:
+            raise QwenBindingError(f"参数 {name} 未声明 role")
+        target = None
+        for decl in (spec.get("bindings") or []):
+            if (decl.get("inputs") or {}).get(role) and role_nid.get(decl.get("role")) is not None:
+                target = decl
+                break
+        if target is None:
+            raise QwenBindingError(f"参数 {name} 的 role={role} 未绑定到任何节点")
+        nid = role_nid[target["role"]]
+        field = target["inputs"][role]
+        node = wf[nid]
+        if field not in (node.get("inputs") or {}):
+            raise QwenBindingError(f"missing_input：节点 {nid} 无字段 {field}")
+        if specs[name].get("type") == "enum":
+            try:
+                combo = oi[target["class_type"]]["input"]["required"][field][0]
+            except Exception:
+                raise QwenBindingError(f"节点类型 {target['class_type']} 不可用，无法校验 {field}")
+            if val not in combo:
+                raise HTTPException(400, {"reason": "qwen_param_out_of_range",
+                                          "detail": f"{name}={val} 不在节点可选值内"})
+        node["inputs"][field] = val
+    return wf, role_nid
+
+
+def qwen_stage_map(spec, role_nid):
+    """把「角色 → 中文阶段名」解析成「节点 ID → 阶段名」，用于既有 WS 进度显示。"""
+    stage_roles = {"input_image": "读取原图", "input_image_upload": "读取原图",
+                   "components_loader": "加载 Qwen2.1 组件",
+                   "instruction_encoder": "编辑指令编码", "sampler": "指令编辑采样",
+                   "decode": "VAE 解码", "save": "保存图片"}
+    return {role_nid[r]: label for r, label in stage_roles.items()
+            if role_nid.get(r) is not None}
+
+
+class QwenEditReq(BaseModel):
+    """Qwen 指令编辑请求。字段与 templates/qwen21_instruction_edit/workflow_tp.json 一一对应。"""
+    image_rel: str = ""
+    instruction: str = ""
+    negative: str = ""
+    seed: int | None = None
+    steps: int | None = None
+    cfg: float | None = None
+    model_config = {"extra": "allow"}     # 交给 validate_qwen_params 做显式白名单拒绝
+
+
+class QwenProbeReq(BaseModel):
+    """零 GPU 组装自检：只返回将提交的 API 工作流，不入队。"""
+    image_rel: str = ""
+    instruction: str = ""
+    negative: str = ""
+    seed: int | None = None
+    steps: int | None = None
+    cfg: float | None = None
+    model_config = {"extra": "allow"}
+
+
+def _qwen_input_image(rel):
+    """校验原图存在性与格式；返回 (image_rel, 绝对路径)。不做任何生成。"""
+    rel = (rel or "").strip()
+    if not rel:
+        raise HTTPException(400, {"reason": "qwen_image_required", "detail": "缺少编辑原图"})
+    if rel.startswith("upload:"):
+        name = rel[7:]
+        if not name or os.path.basename(name) != name:
+            raise HTTPException(400, {"reason": "qwen_image_invalid",
+                                      "detail": "非法的上传图片标识"})
+        p = os.path.join(INPUT_ROOT, name)
+        if not os.path.isfile(p):
+            raise HTTPException(404, {"reason": "qwen_image_not_found", "detail": "上传图片不存在"})
+        if os.path.splitext(name)[1].lower() not in QWEN_IMG_EXTS:
+            raise HTTPException(400, {"reason": "qwen_image_bad_format",
+                                      "detail": "原图格式不支持（仅 png/jpg/jpeg/webp）"})
+        return rel, p
+    p = safe_resolve(OUT_ROOT, rel, exts=QWEN_IMG_EXTS)   # 越界/不存在/类型不符由 safe_resolve 拒绝
+    return rel, str(p)
+
+
+def build_qwen_workflow(payload, oi=None):
+    """组装 Qwen 指令编辑 API 工作流（纯内存、零 GPU）。供 /api/qwen_edit 与 probe 共用。"""
+    oi = oi if oi is not None else object_info()
+    wf, spec = load_engine_template(TPL_QWEN_WF, TPL_QWEN_TP)
+    role_nid = resolve_bindings(wf, spec)
+    check_components(spec, oi)
+
+    decl = next(d for d in spec["bindings"] if d.get("role") == "input_image")
+    aliases = {d["class_type"]: d for d in spec["bindings"]
+               if d.get("role", "").startswith("input_image")}
+    rel, abs_path = _qwen_input_image(payload.get("image_rel"))
+    ct, inp = image_node(rel)
+    if ct not in aliases:
+        raise HTTPException(400, {"reason": "qwen_image_loader_mismatch",
+                                  "detail": f"图片节点类型 {ct} 未在模板声明 "
+                                            f"{sorted(aliases)}"})
+    img_decl = None if ct == decl["class_type"] else aliases[ct]
+    clean = validate_qwen_params(spec, payload)
+    if clean.get("seed") is None or clean.get("seed") < 0:
+        clean["seed"] = random.randint(0, 2**31 - 1)
+
+    api, role_nid = apply_qwen_bindings(wf, spec, role_nid, clean, oi, img_decl)
+    img_role = (img_decl or decl).get("role")
+    # 原图节点写入实际图片标识（画廊图 `sub/name.png [output]` / 上传图 `name.png`）
+    api[role_nid[img_role]] = {"class_type": ct, "inputs": inp}
+    # 输出前缀由模板固定，防止客户端改写输出路径
+    out = spec.get("output") or {}
+    api[role_nid["save"]]["inputs"]["filename_prefix"] = out["filename_prefix"]
+
+    # 组装后完整性复核：所有必需绑定均已落位（别名声明按是否启用分别复核）
+    for decl2 in spec["bindings"]:
+        role2 = decl2["role"]
+        if role2.startswith("input_image") and role2 != img_role:
+            continue
+        nid = role_nid[role2]
+        inputs = api[nid].get("inputs") or {}
+        for f in (decl2.get("require_inputs") or []):
+            if f not in inputs:
+                raise QwenBindingError(f"post_check：角色 {role2} 缺少 {f}")
+    # 组装后完整性复核：每个被接受的参数都必须真的落到节点字段上（不接受静默丢弃）
+    sampler_in = api[role_nid["sampler"]]["inputs"]
+    enc_in = api[role_nid["instruction_encoder"]]["inputs"]
+    field_of = {"instruction": "prompt", "negative": "negative_prompt"}
+    for name in _qwen_param_specs(spec, with_optional=True):
+        if name not in clean:
+            raise QwenBindingError(f"post_check：参数 {name} 未写入")
+        field = field_of.get(name, name)
+        holder = sampler_in if field in sampler_in else enc_in
+        if field not in holder:
+            raise QwenBindingError(f"post_check：参数 {name} 未落位到任何节点字段")
+        if holder[field] != clean[name]:
+            raise QwenBindingError(
+                f"post_check：参数 {name} 未生效（期望 {clean[name]!r} 实际 {holder[field]!r}）")
+    return {"api": api, "spec": spec, "role_nid": role_nid, "params": clean,
+            "image_rel": rel, "image_abs": abs_path, "image_role": img_role}
+
+
+@app.get("/api/qwen_edit/meta")
+def qwen_edit_meta():
+    """Qwen 引擎元信息：独立默认参数、组件、LoRA 候选（按引擎过滤）、可用性。零 GPU。"""
+    try:
+        wf, spec = load_engine_template(TPL_QWEN_WF, TPL_QWEN_TP)
+        role_nid = resolve_bindings(wf, spec)
+        bind_error = None
+    except QwenBindingError as e:
+        spec, role_nid, bind_error = {}, {}, str(e)
+    comps, comp_error = {}, None
+    if spec:
+        try:
+            oi = object_info()
+            check_components(spec, oi)
+            comps = {k: v.get("file") for k, v in spec["components"].items()}
+        except HTTPException as e:
+            comp_error = e.detail
+        except Exception as e:
+            comp_error = f"{type(e).__name__}: {str(e)[:120]}"
+    lora = spec.get("lora") or {}
+    cands = []
+    for name in (lora.get("qwen_candidates") or []):
+        p = os.path.join(LORA_DIR, name)
+        if os.path.isfile(p):
+            cands.append(name)
+    return {
+        "engine": spec.get("engine", "qwen21_instruction_edit"),
+        "label": spec.get("engine_label", "Qwen2.1 指令编辑"),
+        "family": spec.get("family"),
+        "base_model": spec.get("base_model"),
+        "defaults": spec.get("ui_defaults", {}),
+        "param_specs": _qwen_param_specs(spec),
+        "editable": list(QWEN_EDITABLE),
+        "width_height_note": spec.get("width_height_note", ""),
+        "components": comps,
+        "components_ok": comp_error is None,
+        "components_error": comp_error,
+        "bindings_ok": bind_error is None,
+        "bindings_error": bind_error,
+        "qwen_loras": cands,
+        "lora_supported": bool(lora.get("supported")),
+        "lora_reason": lora.get("reason", ""),
+        "lora_excluded_missing": lora.get("excluded_missing", []),
+        "image_exts": list(QWEN_IMG_EXTS),
+    }
+
+
+@app.post("/api/qwen_edit/probe")
+def qwen_edit_probe(req: QwenProbeReq):
+    """零 GPU 组装自检：返回将提交的 API 工作流与绑定结果，绝不入队、绝不提交 ComfyUI。"""
+    payload = {k: v for k, v in req.model_dump().items() if v is not None and v != ""}
+    built = build_qwen_workflow(payload)
+    return {"dry": True, "engine": built["spec"]["engine"],
+            "role_nodes": built["role_nid"], "params": built["params"],
+            "image_rel": built["image_rel"], "api": built["api"]}
+
+
+@app.post("/api/qwen_edit")
+def qwen_edit(req: QwenEditReq):
+    """Qwen-Image-2.1 Base 指令编辑：原图 + 自然语言指令 → 新图。统一走 B2 单 Worker 队列。"""
+    payload = {k: v for k, v in req.model_dump().items() if v is not None and v != ""}
+    built = build_qwen_workflow(payload)
+    params = dict(built["params"])
+    params["image_rel"] = built["image_rel"]
+    params["engine"] = built["spec"]["engine"]
+    params["components"] = {k: v.get("file") for k, v in built["spec"]["components"].items()}
+    with _QWEN_LOCK:
+        STAGES_QWEN.clear()
+        STAGES_QWEN.update(qwen_stage_map(built["spec"], built["role_nid"]))
+    return enqueue_task("keyframe", "qwen_edit", built["api"], params,
+                        workflow_id=built["spec"]["engine"], seed=built["params"]["seed"])
+
+_QWEN_LOCK = threading.Lock()
+
+
 class RevealReq(BaseModel):
     name: str
-
 
 @app.post("/api/reveal")
 def reveal(req: RevealReq):

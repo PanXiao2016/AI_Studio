@@ -244,6 +244,88 @@
       <div id="vgrid" class="grid grid-cols-2 gap-2 max-h-[360px] overflow-y-auto pr-1"></div>
     </section>
   </div>
+
+  <!-- ===== B4-2：Qwen2.1 指令编辑（独立引擎，与 SDXL 面板互不共享参数）===== -->
+  <section class="card p-5 mt-5" id="qwenPanel">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="font-medium">③ Qwen2.1 指令编辑 <span class="text-xs text-slate-500">Qwen-Image-2.1 Base · 自然语言改图</span></h2>
+      <span id="qwenEngine" class="text-xs text-slate-500">—</span>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <div>
+        <div class="flex gap-3 mb-3">
+          <div class="w-24 shrink-0">
+            <div class="thumb rounded-lg overflow-hidden aspect-[480/832] flex items-center justify-center" id="qwenSlot">
+              <img id="qwenImg" class="w-full h-full object-cover hidden" alt="Qwen 编辑原图" />
+              <span id="qwenEmpty" class="text-[9px] text-slate-600 text-center px-1">点画廊<br>「发送至 Qwen 编辑」</span>
+            </div>
+          </div>
+          <div class="flex-1 min-w-0">
+            <label class="block text-xs text-slate-400 mb-1">编辑指令（自然语言）</label>
+            <textarea id="qwenInstr" rows="4" class="w-full rounded-lg px-3 py-2 text-sm"
+              placeholder="描述「改成什么」+「保留什么」；例如：把表情改成自然温柔的微笑，保持人物身份、发型、服装、画风与构图一致"></textarea>
+            <p class="text-[10px] text-slate-600 mt-1">中文直接可用。指令为空或原图未选时不接受提交。</p>
+          </div>
+        </div>
+
+        <div class="mb-3">
+          <div class="text-[11px] text-slate-400 mb-1">快捷指令模板</div>
+          <div class="flex flex-wrap gap-1">
+            <button onclick="qwenTpl('expr')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">改表情</button>
+            <button onclick="qwenTpl('bg')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">换背景</button>
+            <button onclick="qwenTpl('action')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">调整动作</button>
+            <button onclick="$('qwenInstr').value=''" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-400">清空</button>
+          </div>
+        </div>
+
+        <label class="block text-xs text-slate-400 mb-1">负向提示词（可选，CFG 2.5 下生效）</label>
+        <textarea id="qwenNeg" rows="2" class="w-full rounded-lg px-3 py-2 text-sm mb-3"
+          placeholder="留空即可"></textarea>
+      </div>
+
+      <div>
+        <div class="grid grid-cols-3 gap-2 mb-3">
+          <div><label class="block text-xs text-slate-400 mb-1">Steps</label>
+               <input id="qwenSteps" type="number" min="4" max="60" value="20" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+          <div><label class="block text-xs text-slate-400 mb-1">CFG</label>
+               <input id="qwenCfg" type="number" step="0.1" min="1" max="10" value="2.5" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+          <div><label class="block text-xs text-slate-400 mb-1">种子</label>
+               <input id="qwenSeed" type="number" placeholder="随机" class="w-full rounded-lg px-2 py-1.5 text-xs" /></div>
+        </div>
+        <div class="grid grid-cols-2 gap-2 mb-3">
+          <div><label class="block text-xs text-slate-400 mb-1">Sampler</label>
+               <div class="rounded-lg px-2 py-1.5 text-xs bg-[#0f131b] border border-[#2a3242] text-slate-300">er_sde <span class="text-slate-600">固定</span></div></div>
+          <div><label class="block text-xs text-slate-400 mb-1">Scheduler</label>
+               <div class="rounded-lg px-2 py-1.5 text-xs bg-[#0f131b] border border-[#2a3242] text-slate-300">beta <span class="text-slate-600">固定</span></div></div>
+        </div>
+        <div class="rounded-xl bg-[#0f131b] border border-[#2a3242] p-3 mb-3">
+          <div class="flex items-center justify-between text-[11px]">
+            <span class="text-slate-400">输出尺寸</span>
+            <span class="text-slate-200 tabular-nums">832 × 1248</span>
+          </div>
+          <p class="text-[10px] text-slate-600 mt-1">由原图 + 参考缩放 1024 决定，引擎侧无 width/height 旋钮；不提供虚假尺寸输入。</p>
+          <div class="flex items-center justify-between text-[11px] mt-2">
+            <span class="text-slate-400">组件</span>
+            <span class="text-slate-300">int8_convrot · vae_bf16 · qwen3vl_8b</span>
+          </div>
+          <div class="flex items-center justify-between text-[11px] mt-1">
+            <span class="text-slate-400">LoRA</span>
+            <span id="qwenLora" class="text-slate-500">—</span>
+          </div>
+        </div>
+
+        <button id="btnQwen" onclick="genQwen()" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-medium">生成 Qwen 编辑</button>
+        <div class="mt-2 p-2 rounded-lg bg-[#0f131b] border border-[#2a3242]">
+          <div class="flex items-center justify-between text-[10px] text-slate-500">
+            <span>Qwen 任务状态</span><span id="qwenStage">—</span>
+          </div>
+          <div class="text-[10px] text-slate-600 mt-1" id="qwenTask">尚未提交</div>
+        </div>
+        <p class="text-[10px] text-slate-600 mt-2">独立引擎：不吃 SDXL 的 denoise / Checkpoint / LoRA / FaceDetailer；提交后走 B2 单 Worker 队列，结果进关键帧图库，不覆盖原图。</p>
+      </div>
+    </div>
+  </section>
 </div>
 
 <input type="file" id="filePick" class="hidden" accept="image/*" />
@@ -251,7 +333,13 @@
 <script>
 const S = { lora:null, batch:1, paradigm:"flf",
             start:null, end:null, drive:null, driverName:null, presets:[], drivers:[],
-            ref:null, lastStatus:null, busy:false };
+            ref:null, lastStatus:null, busy:false,
+            qwen:null, qwenBusy:false, qwenTaskId:null, qwenMeta:null };
+const QWEN_TPL = {
+  expr: "将人物的表情调整为自然、温柔的微笑，保持人物身份、发型、服装、整体画风与构图尽可能一致，不要改变其他无关细节。",
+  bg: "将背景替换为清晨柔光的户外庭院，保持人物身份、发型、服装、姿势和整体画风完全不变，不要改变人物的其他细节。",
+  action: "将人物的姿势调整为侧身回眸、一只手轻抬至胸前，保持人物身份、发型、服装、整体画风与画面构图尽可能一致，不要改变其他无关细节。"
+};
 const $ = id => document.getElementById(id);
 const ENGINE = { t2v:"Wan2.2 Q4 · T2V 近似", i2v:"Wan2.2 Q4 · I2V",
                  flf:"Wan2.2 Q4 · FLF", animate:"Wan-Animate-2 · 464×816/33f/6步",
@@ -309,6 +397,7 @@ async function boot(){
     b.className="bt flex-1 py-1.5 rounded-lg text-xs bg-indigo-600";
   });
   setParadigm("flf");
+  loadQwenMeta();
   await Promise.all([loadKeyframes(), loadVideos()]);
   connectWS();
 }
@@ -341,6 +430,7 @@ async function loadKeyframes(){
           <button onclick="pick('end','${it.rel}','${it.url}')" class="flex-1 py-1 rounded bg-fuchsia-600/90 hover:bg-fuchsia-500 text-[10px]">终</button>
         </div>
         <button onclick="sendToI2I('${it.rel}','${it.url}')" class="py-1 rounded bg-slate-700/90 hover:bg-slate-600 text-[10px]">发送至改图</button>
+        <button onclick="sendToQwen('${it.rel}','${it.url}')" class="py-1 rounded bg-emerald-700/90 hover:bg-emerald-600 text-[10px]">发送至 Qwen 编辑</button>
       </div>
     </div>`).join("");
 }
@@ -348,8 +438,7 @@ async function loadKeyframes(){
 async function loadVideos(){
   const items = await api("/api/videos");
   const g = $("vgrid");
-  if(!items.length){ g.innerHTML = `<div class="col-span-2 text-xs text-slate-600 py-6 text-center">还没有成片</div>`; return; }
-  g.innerHTML = items.map(it=>`
+  if(!items.length){ g.innerHTML = `<div class="col-span-2 text-xs text-slate-600 py-6 text-center">还没有成片</div>`; return; }  g.innerHTML = items.map(it=>`
     <div class="thumb rounded-lg overflow-hidden">
       <video src="${it.url}" loop muted autoplay playsinline controls class="w-full aspect-[960/1664] object-cover bg-black"></video>
       <div class="px-2 py-1.5">
@@ -547,6 +636,8 @@ function resetBtns(){
   $("btnA").disabled=false; $("btnA").textContent="开始抽卡";
   $("btnB").disabled=false; $("btnB").textContent=BTN[S.paradigm]||"生成";
   const b=$("btnI2I"); if(b){ b.disabled=false; b.textContent="开始改图"; }
+  const q=$("btnQwen"); if(q){ q.disabled=false; q.textContent="生成 Qwen 编辑"; }
+  S.qwenBusy=false;
 }
 
 /* ---- B4-1 图生图微调 ---- */
@@ -578,8 +669,90 @@ async function genI2I(){
   catch(e){ alert("提交失败："+e.message); resetBtns(); }
 }
 
-function renderStatus(s){
-  $("pill").textContent = s.status==="running"?"运行中":s.status==="done"?"已完成":s.status==="error"?"失败":"空闲";
+/* ---- B4-2 Qwen2.1 指令编辑（独立引擎，参数完全独立于上方 SDXL 面板）---- */
+async function loadQwenMeta(){
+  try{
+    const m = await api("/api/qwen_edit/meta");
+    S.qwenMeta = m;
+    $("qwenEngine").textContent = m.bindings_ok && m.components_ok
+      ? (m.label + " · 就绪") : (m.label + " · 不可用");
+    $("qwenEngine").className = "text-xs " + (m.bindings_ok && m.components_ok ? "text-emerald-400/80" : "text-rose-400/80");
+    const d = m.defaults || {};
+    if(d.steps != null) $("qwenSteps").value = d.steps;
+    if(d.cfg != null) $("qwenCfg").value = d.cfg;
+    if(d.sampler_name) $("qwenSamplerTxt") && ($("qwenSamplerTxt").textContent = d.sampler_name);
+    $("qwenLora").textContent = m.lora_supported ? (m.qwen_loras.join(" / ") || "无") : "本工作流未接入（不暴露选择）";
+    if(!m.components_ok || !m.bindings_ok){
+      $("qwenLora").textContent = "引擎不可用：" + (m.bindings_error || JSON.stringify(m.components_error));
+    }
+    return m;
+  }catch(e){
+    $("qwenEngine").textContent = "元信息读取失败";
+    $("qwenEngine").className = "text-xs text-rose-400/80";
+    return null;
+  }
+}
+
+function sendToQwen(rel, url){
+  // 只带入原图并定位面板，绝不触发生成
+  S.qwen = {rel, url};
+  $("qwenImg").src = url;
+  $("qwenImg").classList.remove("hidden");
+  $("qwenEmpty").classList.add("hidden");
+  $("qwenSlot").classList.add("sel");
+  $("qwenTask").textContent = "原图已带入：" + rel + "（尚未提交）";
+  $("qwenPanel").scrollIntoView({block:"start", behavior:"smooth"});
+  if(!$("qwenInstr").value.trim()) $("qwenInstr").focus();
+}
+
+function qwenTpl(k){
+  const t = QWEN_TPL[k];
+  if(!t) return;
+  $("qwenInstr").value = t;
+  $("qwenInstr").focus();
+}
+
+async function genQwen(){
+  if(S.qwenBusy) return;
+  if(!S.qwen){ alert("请先在关键帧图库悬停图片，点「发送至 Qwen 编辑」选原图"); return; }
+  const instr = $("qwenInstr").value.trim();
+  if(!instr){ alert("编辑指令不能为空：描述要改成什么、要保留什么"); return; }
+  const body = {
+    image_rel: S.qwen.rel,
+    instruction: instr,
+    negative: $("qwenNeg").value,
+    steps: +$("qwenSteps").value,
+    cfg: +$("qwenCfg").value,
+    seed: $("qwenSeed").value ? +$("qwenSeed").value : null
+  };
+  S.qwenBusy = true;
+  $("btnQwen").disabled = true; $("btnQwen").textContent = "提交中…";
+  try{
+    const r = await api("/api/qwen_edit", body);
+    S.qwenTaskId = r.task_id;
+    $("qwenTask").textContent = "已入队 task_id=" + r.task_id + " · 排队位次 " + r.position;
+    $("qwenStage").textContent = "排队中";
+    $("btnQwen").textContent = "排队 / 执行中…";
+  }catch(e){
+    alert("提交失败：" + e.message);
+    S.qwenBusy = false;
+    $("btnQwen").disabled = false; $("btnQwen").textContent = "生成 Qwen 编辑";
+  }
+}
+
+function qwenTick(s){
+  // 只反映 Qwen 自己的任务，不干扰 SDXL 任务的按钮复位
+  if(!S.qwenTaskId || !s || s.task_id !== S.qwenTaskId) return;
+  $("qwenStage").textContent = s.error ? ("失败：" + s.error) : (s.stage || s.status || "—");
+  if(s.status === "done" || s.status === "error"){
+    $("btnQwen").disabled = false; $("btnQwen").textContent = "生成 Qwen 编辑";
+    S.qwenBusy = false;
+    if(s.last && s.last.filename) $("qwenTask").textContent = "产物：" + s.last.filename;
+    if(s.status === "done") loadKeyframes();
+  }
+}
+
+function renderStatus(s){  $("pill").textContent = s.status==="running"?"运行中":s.status==="done"?"已完成":s.status==="error"?"失败":"空闲";
   $("pill").className = "px-3 py-1 rounded-full text-xs " + (
     s.status==="running"?"bg-indigo-600/20 text-indigo-300":
     s.status==="done"?"bg-emerald-600/20 text-emerald-300":
@@ -592,6 +765,7 @@ function renderStatus(s){
     if(s.kind==="keyframe") loadKeyframes();
     if(s.kind==="video") loadVideos();
   }
+  qwenTick(s);
   S.lastStatus=s.status;
 }
 
